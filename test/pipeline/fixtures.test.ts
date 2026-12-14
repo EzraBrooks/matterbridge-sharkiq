@@ -162,3 +162,13 @@ describe('end of mission (RV2930, observed 19:55-19:57)', () => {
     expect(toMatter(props)).toMatchObject({ operationalState: state, runMode })
   })
 })
+
+describe('mop missions (RV2930, observed 20:03-20:11)', () => {
+  it.each([
+    ['rv2930-mopping', MOP_CLEAN_MODE.mop],
+    ['rv2930-vacuum-and-mop', MOP_CLEAN_MODE.vacuumAndMop],
+    ['rv2930-room-mop', MOP_CLEAN_MODE.mop],
+  ])('%s', (name, cleanMode) => {
+    expect(toMatter(fixture(name))).toMatchObject({ operationalState: S.Running, runMode: RUN_MODE.cleaning, cleanMode })
+  })
+})
