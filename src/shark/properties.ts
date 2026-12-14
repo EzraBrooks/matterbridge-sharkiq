@@ -65,6 +65,8 @@ export const Properties = {
   DOCKED_STATUS: 'DockedStatus',
   ERROR_CODE: 'Error_Code',
   EVACUATING: 'Evacuating',
+  /** Non-zero (observed: 270, a countdown in seconds) while the dock washes the mop pad. */
+  PAD_WASH: 'pad_wash',
   /** Non-zero (observed: 40) while the dock is emptying the bin, on newer firmware. */
   EVACUATE: 'evacuate',
   EXTENDED_ERROR_CODE: 'Extended_Error_Code',

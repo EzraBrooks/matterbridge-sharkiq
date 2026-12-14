@@ -240,3 +240,8 @@ export function isEvacuating(props: SharkProps): boolean {
   }
   return readFlag(props[Properties.EVACUATING]) === true
 }
+
+/** Whether the dock is washing the mop pad (`pad_wash` > 0; observed for ~4.5 min after a mop clean). */
+export function isWashingPad(props: SharkProps): boolean {
+  return (readNumber(props[Properties.PAD_WASH]) ?? 0) > 0
+}

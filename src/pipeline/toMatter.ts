@@ -6,7 +6,7 @@ import type { VacuumBattery, VacuumFault } from '../shark/readers.js'
 import { PowerSource, RvcOperationalState } from 'matterbridge/matter/clusters'
 
 import { CLEANING_MODES, OperatingModes, Properties, SystemStatus } from '../shark/properties.js'
-import { isEvacuating, isJobActive, readBattery, readCleaningParameters, readFault, readFlag, readOperatingMode, readPowerMode, readSystemStatus, readWaterTank } from '../shark/readers.js'
+import { isEvacuating, isJobActive, isWashingPad, readBattery, readCleaningParameters, readFault, readFlag, readOperatingMode, readPowerMode, readSystemStatus, readWaterTank } from '../shark/readers.js'
 import { cleanModeForPower, MOP_CLEAN_MODE, RUN_MODE } from './modes.js'
 
 const { OperationalState, ErrorState } = RvcOperationalState
@@ -89,6 +89,9 @@ function stateFromSystemStatus(props: SharkProps): RvcOperationalState.Operation
     case SystemStatus.DOCK_ACTIVITY:
       if (evacuating) {
         return OperationalState.EmptyingDustBin
+      }
+      if (isWashingPad(props)) {
+        return OperationalState.CleaningMop
       }
       // At mission start the robot reports dock activity (pad prep) and may
       // then report nothing more until the next command: with a job set, it
@@ -192,7 +195,7 @@ export function isCleaning(props: SharkProps, preliminary: RvcOperationalState.O
     return true
   }
   const midMission = isJobActive(props) || readFlag(props[Properties.RECHARGING_TO_RESUME]) === true
-  return midMission && (preliminary === OperationalState.SeekingCharger || preliminary === OperationalState.EmptyingDustBin)
+  return midMission && (preliminary === OperationalState.SeekingCharger || preliminary === OperationalState.EmptyingDustBin || preliminary === OperationalState.CleaningMop)
 }
 
 export function toMatter(props: SharkProps): MatterState {

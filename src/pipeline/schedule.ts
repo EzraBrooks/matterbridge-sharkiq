@@ -23,6 +23,7 @@ const ACTIVE = new Set<number>([
   OperationalState.Paused,
   OperationalState.SeekingCharger,
   OperationalState.EmptyingDustBin,
+  OperationalState.CleaningMop,
 ])
 
 const MAX_RATE_LIMIT_BACKOFF_MS = 15 * 60_000

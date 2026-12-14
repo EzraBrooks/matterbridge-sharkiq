@@ -125,8 +125,8 @@ export function powerForCleanMode(mode: number): PowerMode | undefined {
 /**
  * Advertised operational states, ids only: labels on standard ids make
  * matter.js reject the whole registration (upstream #83), and Error must be
- * listed (upstream #79). EmptyingDustBin is a Matter 1.4 state for
- * self-emptying docks.
+ * listed (upstream #79). EmptyingDustBin and CleaningMop are Matter 1.4
+ * states for self-emptying and pad-washing docks.
  */
 export const OPERATIONAL_STATES: RvcOperationalState.OperationalStateStruct[] = [
   RvcOperationalState.OperationalState.Stopped,
@@ -137,4 +137,5 @@ export const OPERATIONAL_STATES: RvcOperationalState.OperationalStateStruct[] = 
   RvcOperationalState.OperationalState.Charging,
   RvcOperationalState.OperationalState.Docked,
   RvcOperationalState.OperationalState.EmptyingDustBin,
+  RvcOperationalState.OperationalState.CleaningMop,
 ].map(operationalStateId => ({ operationalStateId }))
