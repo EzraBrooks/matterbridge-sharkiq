@@ -6,8 +6,8 @@ import type { VacuumBattery, VacuumFault } from '../shark/readers.js'
 import { PowerSource, RvcOperationalState } from 'matterbridge/matter/clusters'
 
 import { CLEANING_MODES, OperatingModes, Properties, SystemStatus } from '../shark/properties.js'
-import { isJobActive, readBattery, readFault, readFlag, readOperatingMode, readPowerMode, readSystemStatus, readWaterTank } from '../shark/readers.js'
-import { cleanModeForPower, RUN_MODE } from './modes.js'
+import { isJobActive, readBattery, readCleaningParameters, readFault, readFlag, readOperatingMode, readPowerMode, readSystemStatus, readWaterTank } from '../shark/readers.js'
+import { cleanModeForPower, MOP_CLEAN_MODE, RUN_MODE } from './modes.js'
 
 const { OperationalState, ErrorState } = RvcOperationalState
 
@@ -160,6 +160,27 @@ export function batteryAttributes(battery: VacuumBattery): Pick<MatterState, 'ba
   }
 }
 
+/**
+ * The clean mode to report. On mop-capable models the mop modes are a choice
+ * for the *next* clean, so while idle nothing is reported and the
+ * controller's selection stands; during a clean the robot's own
+ * CleaningParameters say which kind it is doing.
+ */
+export function reportedCleanMode(props: SharkProps, cleaning: boolean): number | undefined {
+  const { mopCapable, cleanType } = readCleaningParameters(props)
+  if (!mopCapable) {
+    return cleanModeForPower(readPowerMode(props))
+  }
+  if (!cleaning) {
+    return undefined
+  }
+  switch (cleanType) {
+    case 'wet': return MOP_CLEAN_MODE.mop
+    case 'deep': return MOP_CLEAN_MODE.vacuumAndMop
+    default: return cleanModeForPower(readPowerMode(props))
+  }
+}
+
 export function toMatter(props: SharkProps): MatterState {
   const preliminary = operationalState(props, false)
   const running = preliminary === OperationalState.Running
@@ -170,7 +191,7 @@ export function toMatter(props: SharkProps): MatterState {
   const cleaning = preliminary === OperationalState.Running || preliminary === OperationalState.Paused
   return {
     runMode: cleaning ? RUN_MODE.cleaning : RUN_MODE.idle,
-    cleanMode: cleanModeForPower(readPowerMode(props)),
+    cleanMode: reportedCleanMode(props, cleaning),
     operationalState: state,
     operationalError: error,
     ...batteryAttributes(readBattery(props)),

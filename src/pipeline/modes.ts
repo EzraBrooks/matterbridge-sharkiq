@@ -1,7 +1,7 @@
 // Static Matter configuration for a Shark vacuum: the run modes, clean modes
 // and operational states it advertises. Fixed at endpoint construction.
 
-import type { PowerMode } from '../shark/readers.js'
+import type { CleanType, PowerMode } from '../shark/readers.js'
 
 import { RvcCleanMode, RvcOperationalState, RvcRunMode } from 'matterbridge/matter/clusters'
 
@@ -72,6 +72,47 @@ export const CLEAN_MODES: ReadonlyArray<{ option: RvcCleanMode.ModeOption, power
 ]
 
 export const DEFAULT_CLEAN_MODE = 2
+
+/** Extra clean modes on mop-capable models. Applied when the next clean starts. */
+export const MOP_CLEAN_MODE = { mop: 4, vacuumAndMop: 5 } as const
+
+export const MOP_CLEAN_MODES: RvcCleanMode.ModeOption[] = [
+  {
+    label: 'Mop',
+    mode: MOP_CLEAN_MODE.mop,
+    modeTags: [
+      { value: RvcCleanMode.ModeTag.Mop },
+    ],
+  },
+  {
+    label: 'Vacuum & Mop',
+    mode: MOP_CLEAN_MODE.vacuumAndMop,
+    modeTags: [
+      { value: RvcCleanMode.ModeTag.VacuumThenMop },
+      { value: RvcCleanMode.ModeTag.Vacuum },
+      { value: RvcCleanMode.ModeTag.Mop },
+    ],
+  },
+]
+
+export function supportedCleanModes(mopCapable: boolean): RvcCleanMode.ModeOption[] {
+  const vacuum = CLEAN_MODES.map(m => m.option)
+  return mopCapable
+    ? [
+        ...vacuum,
+        ...MOP_CLEAN_MODES,
+      ]
+    : vacuum
+}
+
+/** The Shark clean type a clean mode asks for: `wet` mops, `deep` vacuums then mops. */
+export function cleanTypeForMode(mode: number | undefined): CleanType {
+  switch (mode) {
+    case MOP_CLEAN_MODE.mop: return 'wet'
+    case MOP_CLEAN_MODE.vacuumAndMop: return 'deep'
+    default: return 'dry'
+  }
+}
 
 export function cleanModeForPower(power: PowerMode | undefined): number | undefined {
   return CLEAN_MODES.find(m => m.power === power)?.option.mode

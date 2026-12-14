@@ -6,9 +6,9 @@ import { readFileSync } from 'node:fs'
 import { RvcOperationalState } from 'matterbridge/matter/clusters'
 import { describe, expect, it } from 'vitest'
 
-import { RUN_MODE } from '../../src/pipeline/modes.js'
+import { cleanModeForPower, MOP_CLEAN_MODE, RUN_MODE } from '../../src/pipeline/modes.js'
 import { toMatter } from '../../src/pipeline/toMatter.js'
-import { isJobActive, readModelAndSerial, readSystemStatus } from '../../src/shark/readers.js'
+import { isJobActive, readCleaningParameters, readModelAndSerial, readSystemStatus } from '../../src/shark/readers.js'
 
 const { OperationalState: S } = RvcOperationalState
 
@@ -56,5 +56,32 @@ describe('newer-firmware readers', () => {
     }
     expect(toMatter({ ...docked, Charging_Status: false }).operationalState).toBe(S.Docked)
     expect(toMatter({ ...docked, Evacuating: true }).operationalState).toBe(S.EmptyingDustBin)
+  })
+})
+
+describe('readCleaningParameters', () => {
+  it('detects mop-capable models and the current clean type', () => {
+    expect(readCleaningParameters(fixture('rv2930-cleaning'))).toEqual({ mopCapable: true, cleanType: 'dry' })
+    expect(readCleaningParameters(fixture('rv2820-docked'))).toEqual({ mopCapable: false })
+    expect(readCleaningParameters({ CleaningParameters: '{"Wet":1,"Dry":0,"Deep":0}' }).cleanType).toBe('wet')
+    expect(readCleaningParameters({ CleaningParameters: '{"Wet":0,"Dry":0,"Deep":1}' }).cleanType).toBe('deep')
+  })
+})
+
+describe('reported clean mode on a mop model', () => {
+  it('reports nothing while docked, so the controller selection stands', () => {
+    const docked = {
+      ...fixture('rv2930-cleaning'),
+      Operating_Mode_Ex: '{"operating_mode":3,"sys_st":13}',
+      AreasToClean_V3: '*',
+    }
+    expect(toMatter(docked).cleanMode).toBeUndefined()
+  })
+
+  it('reports the kind of clean in progress', () => {
+    const cleaning = fixture('rv2930-cleaning')
+    expect(toMatter(cleaning).cleanMode).toBe(cleanModeForPower(0))
+    expect(toMatter({ ...cleaning, CleaningParameters: '{"Wet":1,"Dry":0,"Deep":0}' }).cleanMode).toBe(MOP_CLEAN_MODE.mop)
+    expect(toMatter({ ...cleaning, CleaningParameters: '{"Wet":0,"Dry":0,"Deep":1}' }).cleanMode).toBe(MOP_CLEAN_MODE.vacuumAndMop)
   })
 })

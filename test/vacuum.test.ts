@@ -106,14 +106,15 @@ describe('createVacuumController', () => {
   })
 
   it('sends a command in order, then polls soon after', async () => {
-    const { controller, client, attributes } = setup({ ...DOCKED, Robot_Room_List: 'M:Kitchen:Hall', AreasToClean_V3: '' })
+    // An older (V2 area filter) robot: the filter, then START.
+    const { controller, client, attributes } = setup({ ...DOCKED, Robot_Room_List: 'M:Kitchen:Hall' })
     controller.start()
     await vi.advanceTimersByTimeAsync(0)
     const kitchen = buildAreas(['Kitchen', 'Hall'])[0].areaId
     attributes.set('serviceArea.selectedAreas', [kitchen])
     controller.dispatch({ kind: 'runMode', mode: RUN_MODE.cleaning })
     await vi.advanceTimersByTimeAsync(0)
-    expect(client.setProperty.mock.calls.map(c => c[1])).toEqual(['AreasToClean_V3', 'Operating_Mode'])
+    expect(client.setProperty.mock.calls.map(c => c[1])).toEqual(['AreasToClean_V2', 'Operating_Mode'])
     await vi.advanceTimersByTimeAsync(3000)
     expect(client.getProperties).toHaveBeenCalledTimes(1)
     await controller.stop()

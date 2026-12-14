@@ -14,7 +14,7 @@ import { toMatter } from './pipeline/toMatter.js'
 import { buildAuthorizeUrl, createPkce, exchangeCode, parseCallback } from './shark/auth.js'
 import { createSharkClient } from './shark/client.js'
 import { Properties } from './shark/properties.js'
-import { isVacuum, readFirmwareVersion, readModelAndSerial } from './shark/readers.js'
+import { isVacuum, readCleaningParameters, readFirmwareVersion, readModelAndSerial } from './shark/readers.js'
 import { parseRoomList, ROOM_CLEAN_PRESETS } from './shark/rooms.js'
 import { clearAllTokens, clearPkce, readPkce, writeAuth0Tokens, writeAylaTokens, writePkce } from './shark/tokens.js'
 import { createVacuumController } from './vacuum.js'
@@ -196,6 +196,7 @@ export class SharkPlatform extends MatterbridgeDynamicPlatform {
       },
       areas,
       initial: initialState,
+      mopCapable: readCleaningParameters(props).mopCapable,
       serverMode: this.config.serverMode !== false,
       dispatch: command => controller?.dispatch(command),
     })

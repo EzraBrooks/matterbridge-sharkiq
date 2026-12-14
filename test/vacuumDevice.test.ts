@@ -9,7 +9,7 @@ import { addBridgedDevice, createServerNode, createTestEnvironment, destroyTestE
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { buildAreas } from '../src/pipeline/areas.js'
-import { RUN_MODE } from '../src/pipeline/modes.js'
+import { MOP_CLEAN_MODE, RUN_MODE } from '../src/pipeline/modes.js'
 import { toMatter } from '../src/pipeline/toMatter.js'
 import { SharkVacuum } from '../src/vacuumDevice.js'
 
@@ -17,6 +17,7 @@ const AREAS = buildAreas(['Kitchen', 'Living Room', 'Downstairs Toilet'])
 const dispatched: MatterCommand[] = []
 
 let device: SharkVacuum
+let mopper: SharkVacuum
 
 beforeAll(async () => {
   await setupTest('SharkVacuumDevice', false)
@@ -41,6 +42,16 @@ beforeAll(async () => {
     dispatch: command => dispatched.push(command),
   })
   expect(await addBridgedDevice(aggregator, device)).toBe(true)
+  mopper = new SharkVacuum({
+    identity: { name: 'Mop Shark', dsn: 'AC000W000000002', model: 'RV2930' },
+    areas: buildAreas([
+      { id: 'AZ_1', name: 'Dining Room' },
+    ]),
+    serverMode: false,
+    mopCapable: true,
+    dispatch: command => dispatched.push(command),
+  })
+  expect(await addBridgedDevice(aggregator, mopper)).toBe(true)
 })
 
 afterAll(async () => {
@@ -92,5 +103,20 @@ describe('sharkVacuum', () => {
     expect(await device.setAttribute('powerSource', 'batPercentRemaining', 128)).toBe(true)
     expect(await device.setAttribute('rvcOperationalState', 'operationalError', { errorStateId: RvcOperationalState.ErrorState.BrushJammed, errorStateDetails: 'Brushroll stuck' })).toBe(true)
     expect(device.getAttribute(RvcOperationalState.Cluster, 'operationalState')).toBe(RvcOperationalState.OperationalState.Error)
+  })
+})
+
+describe('sharkVacuum on a mop-capable model', () => {
+  it('offers the mop modes and accepts selecting one', async () => {
+    expect(mopper.getAttribute(RvcCleanMode.Cluster, 'supportedModes')?.map((m: { label: string }) => m.label))
+      .toEqual([
+        'Eco',
+        'Normal',
+        'Max',
+        'Mop',
+        'Vacuum & Mop',
+      ])
+    await mopper.invokeBehaviorCommand('rvcCleanMode', 'RvcCleanMode.changeToMode', { newMode: MOP_CLEAN_MODE.mop })
+    expect(mopper.getAttribute(RvcCleanMode.Cluster, 'currentMode')).toBe(MOP_CLEAN_MODE.mop)
   })
 })

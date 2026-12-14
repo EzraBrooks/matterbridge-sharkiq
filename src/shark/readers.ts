@@ -194,3 +194,35 @@ export function readFirmwareVersion(props: SharkProps): string | undefined {
     ? raw.trim()
     : undefined
 }
+
+export type CleanType = 'dry' | 'wet' | 'deep'
+
+/**
+ * Mop-capable models report `CleaningParameters` as a JSON string such as
+ * `{"Wet":0,"Dry":1,"Deep":0,"CleanStage":1}`; vacuum-only models report an
+ * empty string. "Deep" is the app's vacuum-then-mop.
+ */
+export function readCleaningParameters(props: SharkProps): { mopCapable: boolean, cleanType?: CleanType } {
+  const raw = props[Properties.CLEANING_PARAMETERS]
+  if (typeof raw !== 'string' || !raw.trim().startsWith('{')) {
+    return { mopCapable: false }
+  }
+  try {
+    const params = JSON.parse(raw) as Record<string, unknown>
+    const cleanType: CleanType | undefined = readFlag(params.Deep)
+      ? 'deep'
+      : readFlag(params.Wet)
+        ? 'wet'
+        : readFlag(params.Dry)
+          ? 'dry'
+          : undefined
+    return {
+      mopCapable: true,
+      ...(cleanType
+        ? { cleanType }
+        : {}),
+    }
+  } catch {
+    return { mopCapable: false }
+  }
+}

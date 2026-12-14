@@ -8,9 +8,9 @@ import type { MatterState } from './toMatter.js'
 import { RvcOperationalState } from 'matterbridge/matter/clusters'
 
 import { OperatingModes, Properties } from '../shark/properties.js'
-import { areaFilterWrite } from '../shark/rooms.js'
+import { areaFilterWrite, ROOM_CLEAN_PRESETS } from '../shark/rooms.js'
 import { roomsForSelection } from './areas.js'
-import { powerForCleanMode, RUN_MODE } from './modes.js'
+import { cleanTypeForMode, powerForCleanMode, RUN_MODE } from './modes.js'
 
 export type MatterCommand
   = | { kind: 'runMode', mode: number }
@@ -36,26 +36,48 @@ export interface CommandContext {
   areas: AreaDef[]
   /** Map id the area ids belong to, for the area filter. */
   mapId: string
+  /** RvcCleanMode.currentMode as currently on the endpoint. */
+  cleanMode?: number
   roomCleanOptions?: RoomCleanOptions
 }
 
 const setMode = (mode: number): SharkWrite => ({ name: Properties.OPERATING_MODE, value: mode })
 
-/** Start a clean: restricted to the selected rooms when there is a real selection. */
+const WHOLE_HOME_MODE = {
+  dry: OperatingModes.START,
+  wet: OperatingModes.MOP,
+  deep: OperatingModes.VACUUM_AND_MOP,
+} as const
+
+/**
+ * Start a clean, restricted to the selected rooms when there is a real
+ * selection, in the kind (vacuum, mop, vacuum and mop) the clean mode asks for.
+ */
 function startClean(ctx: CommandContext): SharkWrite[] {
   if (ctx.state?.operationalState === RvcOperationalState.OperationalState.Paused) {
     return [
       setMode(OperatingModes.START),
     ]
   }
+  const cleanType = cleanTypeForMode(ctx.cleanMode)
   const rooms = roomsForSelection(ctx.selectedAreas, ctx.areas)
-  return rooms === undefined
-    // Whole home: START alone, like the robot's button and the app.
-    ? [
-        setMode(OperatingModes.START),
-      ]
+  if (rooms === undefined) {
+    // Whole home: the operating mode alone, like the robot's button and the app.
+    return [
+      setMode(WHOLE_HOME_MODE[cleanType]),
+    ]
+  }
+  const filter = areaFilterWrite(ctx.props, ctx.mapId, rooms, {
+    ...(ctx.roomCleanOptions ?? ROOM_CLEAN_PRESETS.standard),
+    cleanType,
+  })
+  // A V3 area filter starts the clean by itself (verified on an RV2820, and
+  // what shark2mqtt does); START after it could override a wet clean type.
+  // The older V2 filter needs START.
+  return filter.name === Properties.AREAS_TO_CLEAN_V3
+    ? [filter]
     : [
-        areaFilterWrite(ctx.props, ctx.mapId, rooms, ctx.roomCleanOptions),
+        filter,
         setMode(OperatingModes.START),
       ]
 }
@@ -72,6 +94,7 @@ export function toShark(command: MatterCommand, ctx: CommandContext): SharkWrite
           ]
         : []
     case 'cleanMode': {
+      // Mop modes have no robot setting: they are applied when a clean starts.
       const power = powerForCleanMode(command.mode)
       return power === undefined
         ? []

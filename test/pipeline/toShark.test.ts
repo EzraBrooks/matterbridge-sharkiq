@@ -4,7 +4,7 @@ import { RvcOperationalState } from 'matterbridge/matter/clusters'
 import { describe, expect, it } from 'vitest'
 
 import { buildAreas } from '../../src/pipeline/areas.js'
-import { RUN_MODE } from '../../src/pipeline/modes.js'
+import { MOP_CLEAN_MODE, RUN_MODE } from '../../src/pipeline/modes.js'
 import { toMatter } from '../../src/pipeline/toMatter.js'
 import { selectAreasWriteBack, toShark } from '../../src/pipeline/toShark.js'
 import { encodeRoomListV3 } from '../../src/shark/rooms.js'
@@ -37,7 +37,7 @@ describe('toShark', () => {
     expect(toShark({ kind: 'runMode', mode: RUN_MODE.cleaning }, ctx())).toEqual([START])
   })
 
-  it('writes the area filter before START for a room selection', () => {
+  it('sends only the V3 area filter for a room selection (it starts the clean)', () => {
     expect(toShark({ kind: 'runMode', mode: RUN_MODE.cleaning }, ctx({
       selectedAreas: [
         id('Hall'),
@@ -48,7 +48,6 @@ describe('toShark', () => {
         name: 'AreasToClean_V3',
         value: encodeRoomListV3(['Hall', 'Kitchen'], 'MAP1'),
       },
-      START,
     ])
   })
 
@@ -148,5 +147,48 @@ describe('selectAreasWriteBack', () => {
     }, AREAS)).toBeUndefined()
     expect(selectAreasWriteBack({ kind: 'pause' }, AREAS)).toBeUndefined()
     expect(selectAreasWriteBack({ kind: 'selectAreas', areas: [] }, buildAreas([]))).toBeUndefined()
+  })
+})
+
+describe('toShark on older (V2) robots', () => {
+  it('writes the V2 area filter, then START', () => {
+    const props = { DockedStatus: 1, Operating_Mode: 0 }
+    const writes = toShark({ kind: 'runMode', mode: RUN_MODE.cleaning }, ctx({
+      props,
+      selectedAreas: [
+        id('Hall'),
+      ],
+    }))
+    expect(writes.map(w => w.name)).toEqual(['AreasToClean_V2', 'Operating_Mode'])
+  })
+})
+
+describe('toShark mop modes', () => {
+  it('starts a whole-home mop or vacuum-and-mop with their operating modes', () => {
+    expect(toShark({ kind: 'runMode', mode: RUN_MODE.cleaning }, ctx({ cleanMode: MOP_CLEAN_MODE.mop }))).toEqual([
+      { name: 'Operating_Mode', value: 7 },
+    ])
+    expect(toShark({ kind: 'runMode', mode: RUN_MODE.cleaning }, ctx({ cleanMode: MOP_CLEAN_MODE.vacuumAndMop }))).toEqual([
+      { name: 'Operating_Mode', value: 8 },
+    ])
+  })
+
+  it('mops selected rooms with a wet area filter', () => {
+    const [write] = toShark({ kind: 'runMode', mode: RUN_MODE.cleaning }, ctx({
+      cleanMode: MOP_CLEAN_MODE.mop,
+      selectedAreas: [
+        id('Hall'),
+      ],
+    }))
+    expect(JSON.parse(String(write.value))).toMatchObject({
+      areas_to_clean: {
+        UserRoom: ['Hall'],
+      },
+      cleantype: 'wet',
+    })
+  })
+
+  it('stores mop modes on the endpoint instead of writing anything', () => {
+    expect(toShark({ kind: 'cleanMode', mode: MOP_CLEAN_MODE.mop }, ctx())).toEqual([])
   })
 })

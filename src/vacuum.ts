@@ -135,6 +135,7 @@ export function createVacuumController(options: VacuumControllerOptions): Vacuum
       selectedAreas: endpoint.getAttribute('serviceArea', 'selectedAreas') ?? [],
       areas,
       mapId: options.mapId,
+      cleanMode: endpoint.getAttribute('rvcCleanMode', 'currentMode'),
       roomCleanOptions: options.roomCleanOptions,
     })
 

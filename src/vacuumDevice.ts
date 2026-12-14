@@ -11,7 +11,7 @@ import { MatterbridgeRvcCleanModeServer, RoboticVacuumCleaner } from 'matterbrid
 import { RvcCleanMode } from 'matterbridge/matter/clusters'
 
 import { toSupportedAreas } from './pipeline/areas.js'
-import { CLEAN_MODES, DEFAULT_CLEAN_MODE, OPERATIONAL_STATES, RUN_MODE, RUN_MODES } from './pipeline/modes.js'
+import { DEFAULT_CLEAN_MODE, OPERATIONAL_STATES, RUN_MODE, RUN_MODES, supportedCleanModes } from './pipeline/modes.js'
 
 export interface SharkVacuumIdentity {
   name: string
@@ -28,19 +28,21 @@ export interface SharkVacuumOptions {
   initial?: MatterState
   /** Server mode (own Matter node and QR code) rather than bridged. */
   serverMode: boolean
+  /** Mop-capable model: adds the Mop and Vacuum & Mop clean modes. */
+  mopCapable?: boolean
   dispatch: (command: MatterCommand) => void
 }
 
 const PLUGIN_VERSION_NUMBER = 1
 
 export class SharkVacuum extends RoboticVacuumCleaner {
-  constructor({ identity, areas, initial, serverMode, dispatch }: SharkVacuumOptions) {
+  constructor({ identity, areas, initial, serverMode, mopCapable = false, dispatch }: SharkVacuumOptions) {
     super(identity.name, identity.dsn, {
       mode: serverMode ? 'server' : undefined,
       currentRunMode: initial?.runMode ?? RUN_MODE.idle,
       supportedRunModes: RUN_MODES,
       currentCleanMode: initial?.cleanMode ?? DEFAULT_CLEAN_MODE,
-      supportedCleanModes: CLEAN_MODES.map(m => m.option),
+      supportedCleanModes: supportedCleanModes(mopCapable),
       operationalState: initial?.operationalState,
       operationalStateList: OPERATIONAL_STATES,
       supportedAreas: toSupportedAreas(areas),
