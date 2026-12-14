@@ -25,6 +25,7 @@ function ctx(overrides: Partial<CommandContext> = {}): CommandContext {
     state: toMatter(DOCKED_PROPS),
     selectedAreas: [],
     areas: AREAS,
+    mapId: 'MAP1',
     ...overrides,
   }
 }

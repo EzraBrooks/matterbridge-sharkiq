@@ -1,12 +1,14 @@
-// Rooms (from Shark's Robot_Room_List) as Matter ServiceArea areas.
+// Rooms (from the MARD file or Robot_Room_List) as Matter ServiceArea areas.
 
 import type { ServiceArea } from 'matterbridge/matter/clusters'
+
+import type { Room } from '../shark/rooms.js'
 
 import { CommonAreaNamespaceTag } from 'matterbridge/matter'
 
 export interface AreaDef {
   areaId: number
-  /** Shark room name, sent back verbatim in the area filter. Undefined for "Everywhere". */
+  /** Robot room id, sent back verbatim in the area filter. Undefined for "Everywhere". */
   room?: string
   label: string
 }
@@ -29,18 +31,25 @@ export function areaIdForRoom(room: string): number {
   return (hash & 0x7FFFFFFF) || 1
 }
 
-export function buildAreas(rooms: string[]): AreaDef[] {
+/**
+ * Areas for a map's rooms. Ids hash the robot's room id, which survives the
+ * user renaming the room in the app. A bare string is a room whose id is its name.
+ */
+export function buildAreas(rooms: ReadonlyArray<Room | string>): AreaDef[] {
   if (rooms.length === 0) {
     return [EVERYWHERE]
   }
   const used = new Set<number>()
-  return rooms.map((room) => {
-    let areaId = areaIdForRoom(room)
+  return rooms.map((entry) => {
+    const { id, name } = typeof entry === 'string'
+      ? { id: entry, name: entry }
+      : entry
+    let areaId = areaIdForRoom(id)
     while (used.has(areaId)) {
       areaId = (areaId % 0x7FFFFFFF) + 1
     }
     used.add(areaId)
-    return { areaId, room, label: room }
+    return { areaId, room: id, label: name }
   })
 }
 
@@ -94,7 +103,7 @@ export function toSupportedAreas(areas: AreaDef[]): ServiceArea.Area[] {
         floorNumber: null,
         areaType: area.room === undefined
           ? null
-          : areaTypeForRoom(area.room),
+          : areaTypeForRoom(area.label),
       },
       landmarkInfo: null,
     },

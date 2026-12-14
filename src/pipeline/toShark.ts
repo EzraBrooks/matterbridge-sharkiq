@@ -34,6 +34,8 @@ export interface CommandContext {
   /** ServiceArea.selectedAreas as currently on the endpoint. */
   selectedAreas: readonly number[]
   areas: AreaDef[]
+  /** Map id the area ids belong to, for the area filter. */
+  mapId: string
   roomCleanOptions?: RoomCleanOptions
 }
 
@@ -53,7 +55,7 @@ function startClean(ctx: CommandContext): SharkWrite[] {
         setMode(OperatingModes.START),
       ]
     : [
-        areaFilterWrite(ctx.props, rooms, ctx.roomCleanOptions),
+        areaFilterWrite(ctx.props, ctx.mapId, rooms, ctx.roomCleanOptions),
         setMode(OperatingModes.START),
       ]
 }

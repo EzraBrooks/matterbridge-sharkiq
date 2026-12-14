@@ -1,12 +1,17 @@
+import { readFileSync } from 'node:fs'
+
 import { describe, expect, it } from 'vitest'
 
-import { areaFilterWrite, chooseAreaFilterProperty, encodeRoomListV2, encodeRoomListV3, parseRoomList, ROOM_CLEAN_PRESETS } from '../../src/shark/rooms.js'
+import { areaFilterWrite, chooseAreaFilterProperty, encodeRoomListV2, encodeRoomListV3, parseMard, parseRoomList, ROOM_CLEAN_PRESETS } from '../../src/shark/rooms.js'
 
 describe('parseRoomList', () => {
   it('splits the map id from the rooms', () => {
     expect(parseRoomList('6ABE3ECC:Kitchen:Dining Room')).toEqual({
       mapId: '6ABE3ECC',
-      rooms: ['Kitchen', 'Dining Room'],
+      rooms: [
+        { id: 'Kitchen', name: 'Kitchen' },
+        { id: 'Dining Room', name: 'Dining Room' },
+      ],
     })
   })
 
@@ -65,9 +70,41 @@ describe('chooseAreaFilterProperty', () => {
 describe('areaFilterWrite', () => {
   it('encodes for the property the vacuum listens to, with its map id', () => {
     const props = { Robot_Room_List: '6ABE3ECC:Kitchen:Hall', AreasToClean_V3: '' }
-    expect(areaFilterWrite(props, ['Kitchen'])).toEqual({
+    expect(areaFilterWrite(props, '6ABE3ECC', ['Kitchen'])).toEqual({
       name: 'AreasToClean_V3',
       value: encodeRoomListV3(['Kitchen'], '6ABE3ECC'),
     })
+  })
+})
+
+const mard = (name: string) => JSON.parse(readFileSync(new URL(`../fixtures/${name}.json`, import.meta.url), 'utf8'))
+
+describe('parseMard', () => {
+  it('maps robot room ids to the names from the app', () => {
+    expect(parseMard(mard('rv2930-mard'))).toEqual({
+      mapId: '577D3F37',
+      rooms: [
+        { id: 'AZ_1', name: 'Dining Room' },
+        { id: 'AZ_3', name: 'Kitchen' },
+        { id: 'AZ_2', name: 'Hallway' },
+        { id: 'AZ_6', name: 'Living Room 1' },
+        { id: 'AZ_5', name: 'Laundry Room' },
+        { id: 'AZ_7', name: 'Bathroom' },
+      ],
+    })
+  })
+
+  it('skips no-go zones', () => {
+    expect(parseMard(mard('rv2820-mard'))).toEqual({
+      mapId: '29048C01',
+      rooms: [
+        { id: 'Basement', name: 'Basement' },
+      ],
+    })
+  })
+
+  it('rejects anything without rooms', () => {
+    expect(parseMard(null)).toBeUndefined()
+    expect(parseMard({ floor_id: 'X', areas: [] })).toBeUndefined()
   })
 })

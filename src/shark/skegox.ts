@@ -157,3 +157,16 @@ export async function skegoxSetProperty(fetchImpl: Fetch, region: Region, idToke
     },
   })
 }
+
+/**
+ * The robot's MARD (map area definition) file: rooms with their app names.
+ * Fetched through a presigned download URL. Undefined if the robot has none.
+ */
+export async function skegoxGetMard(fetchImpl: Fetch, region: Region, idToken: string, device: Pick<SkegoxDevice, 'deviceId' | 'householdId'>): Promise<unknown> {
+  const listing = await call(fetchImpl, region, idToken, 'GET', `/devicesEndUserController/${device.householdId}/devices/${device.deviceId}/property-files?properties=MARD`, `SharkNinja MARD for ${device.deviceId}`)
+  const url: unknown = listing?.files?.[0]?.presignedUrl
+  if (typeof url !== 'string' || !url.startsWith('https://')) {
+    return undefined
+  }
+  return requestJson(fetchImpl, url, { method: 'GET' }, `SharkNinja MARD download for ${device.deviceId}`)
+}

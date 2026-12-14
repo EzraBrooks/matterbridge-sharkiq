@@ -171,10 +171,16 @@ export class SharkPlatform extends MatterbridgeDynamicPlatform {
     }
     this.log.debug(`${vacuum.dsn} properties: ${Object.keys(props).sort().join(', ')}`)
 
-    const { rooms } = parseRoomList(props[Properties.ROBOT_ROOM_LIST])
+    const mard = await this.client.getRoomMap(vacuum).catch((error) => {
+      this.log.debug(`${vacuum.name}: no MARD room file (${error}); falling back to Robot_Room_List.`)
+      return undefined
+    })
+    const { mapId, rooms } = mard ?? parseRoomList(props[Properties.ROBOT_ROOM_LIST])
     const areas = buildAreas(rooms)
     this.log.info(`${vacuum.name}: ${rooms.length > 0
-      ? `rooms ${rooms.join(', ')}`
+      ? `rooms ${rooms.map(room => room.name === room.id
+        ? room.name
+        : `${room.name} (${room.id})`).join(', ')}`
       : 'no room list reported; room cleaning unavailable'}.`)
 
     const initialState = toMatter(props)
@@ -200,6 +206,7 @@ export class SharkPlatform extends MatterbridgeDynamicPlatform {
       endpoint: device,
       log: this.log,
       areas,
+      mapId,
       intervals: {
         idleMs: seconds(this.config.pollIntervalIdle, 30, 15),
         activeMs: seconds(this.config.pollIntervalActive, 10, 5),

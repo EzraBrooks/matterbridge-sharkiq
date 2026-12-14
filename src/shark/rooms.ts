@@ -8,22 +8,61 @@ import { Buffer, transcode } from 'node:buffer'
 
 import { Properties } from './properties.js'
 
-export interface RoomList {
-  /** Map identifier ("floor id"), the first segment of `Robot_Room_List`. */
-  mapId: string
-  rooms: string[]
+export interface Room {
+  /** The robot's own id for the room ("AZ_1", or the name on older maps); sent back in area filters. */
+  id: string
+  /** The name the user gave it in the SharkClean app. */
+  name: string
 }
 
-/** Parse `Robot_Room_List` (`mapId:room1:room2...`). Many models never report it. */
-export function parseRoomList(raw: unknown): RoomList {
+export interface RoomMap {
+  /** Map identifier ("floor id"). */
+  mapId: string
+  rooms: Room[]
+}
+
+/**
+ * Parse `Robot_Room_List` (`mapId:room1:room2...`). Many models never report
+ * it, and newer ones list internal ids ("AZ_1") and only some rooms, so
+ * prefer {@link parseMard} when the MARD file is available.
+ */
+export function parseRoomList(raw: unknown): RoomMap {
   if (typeof raw !== 'string' || raw === '') {
     return { mapId: '', rooms: [] }
   }
-  const [mapId, ...rooms] = raw.split(':')
+  const [mapId, ...ids] = raw.split(':')
   return {
     mapId,
-    rooms: rooms.filter(room => room !== ''),
+    rooms: ids.filter(id => id !== '').map(id => ({ id, name: id })),
   }
+}
+
+interface MardArea {
+  robot_room_name?: string
+  user_room_name?: string
+  area_meta_data?: string
+}
+
+/**
+ * Parse the robot's MARD (map area definition) file: the current map's
+ * rooms with their app names. Areas whose metadata is not `UserRoom:...`
+ * (no-go zones and the like) are skipped. Undefined if it has no rooms.
+ */
+export function parseMard(raw: unknown): RoomMap | undefined {
+  const mard = raw as { floor_id?: unknown, areas?: MardArea[] } | null
+  if (!mard || typeof mard.floor_id !== 'string' || !Array.isArray(mard.areas)) {
+    return undefined
+  }
+  const rooms = mard.areas
+    .filter(area => typeof area.area_meta_data === 'string' && area.area_meta_data.startsWith('UserRoom:'))
+    .map((area) => {
+      const id = area.robot_room_name || area.area_meta_data!.slice('UserRoom:'.length)
+      return { id, name: area.user_room_name?.trim() || id }
+    })
+    .filter(room => room.id !== '')
+  return rooms.length === 0
+    ? undefined
+    : { mapId: mard.floor_id, rooms }
 }
 
 /**
@@ -87,12 +126,11 @@ export function chooseAreaFilterProperty(props: SharkProps): typeof Properties.A
     : Properties.AREAS_TO_CLEAN_V3
 }
 
-/** The property write that restricts the next clean to `rooms`. */
-export function areaFilterWrite(props: SharkProps, rooms: string[], options?: RoomCleanOptions): { name: string, value: string } {
-  const { mapId } = parseRoomList(props[Properties.ROBOT_ROOM_LIST])
+/** The property write that restricts the next clean to the rooms with these robot ids. */
+export function areaFilterWrite(props: SharkProps, mapId: string, roomIds: string[], options?: RoomCleanOptions): { name: string, value: string } {
   const name = chooseAreaFilterProperty(props)
   const value = name === Properties.AREAS_TO_CLEAN_V3
-    ? encodeRoomListV3(rooms, mapId, options)
-    : encodeRoomListV2(rooms, mapId)
+    ? encodeRoomListV3(roomIds, mapId, options)
+    : encodeRoomListV2(roomIds, mapId)
   return { name, value }
 }

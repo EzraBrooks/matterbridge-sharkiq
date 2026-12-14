@@ -307,3 +307,57 @@ describe('createSharkClient', () => {
     expect(calls).toHaveLength(1)
   })
 })
+
+describe('getRoomMap', () => {
+  it('downloads and parses the MARD file through its presigned URL', async () => {
+    await signIn()
+    const { fetch, calls } = routeFetch([
+      {
+        match: '/property-files?properties=MARD',
+        respond: () => ({
+          body: {
+            files: [
+              { presignedUrl: 'https://files.example/mard.bin' },
+            ],
+          },
+        }),
+      },
+      {
+        match: 'https://files.example/mard.bin',
+        respond: () => ({
+          body: {
+            floor_id: 'F1',
+            areas: [
+              { robot_room_name: 'AZ_1', user_room_name: 'Den', area_meta_data: 'UserRoom:AZ_1' },
+            ],
+          },
+        }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    expect(await client.getRoomMap(BOTH)).toEqual({
+      mapId: 'F1',
+      rooms: [
+        { id: 'AZ_1', name: 'Den' },
+      ],
+    })
+    // The presigned URL must not receive our bearer token.
+    expect((calls[1].init.headers as Record<string, string> | undefined)?.Authorization).toBeUndefined()
+  })
+
+  it('is undefined for a vacuum only on Ayla', async () => {
+    await signIn()
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch: routeFetch([]).fetch,
+    })
+    expect(await client.getRoomMap(AYLA_ONLY)).toBeUndefined()
+  })
+})

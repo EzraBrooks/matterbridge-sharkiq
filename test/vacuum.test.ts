@@ -36,6 +36,7 @@ function setup(initialProps: Record<string, unknown> = DOCKED) {
   const client = {
     hasCredentials: vi.fn(async () => true),
     listVacuums: vi.fn(async () => [VACUUM]),
+    getRoomMap: vi.fn(async () => undefined),
     getProperties: vi.fn(async () => ({ ...cloud })),
     setProperty: vi.fn(async (_v: SharkVacuumRef, name: string, value: unknown) => {
       cloud = { ...cloud, [name]: value }
@@ -57,6 +58,7 @@ function setup(initialProps: Record<string, unknown> = DOCKED) {
     endpoint,
     log,
     areas: buildAreas(['Kitchen', 'Hall']),
+    mapId: 'M',
     intervals,
     initialProps,
     initialState: toMatter(initialProps),

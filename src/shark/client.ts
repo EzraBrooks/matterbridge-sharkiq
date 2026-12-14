@@ -5,12 +5,14 @@
 import type { Region } from './const.js'
 import type { Fetch, Log } from './http.js'
 import type { SharkProps } from './properties.js'
+import type { RoomMap } from './rooms.js'
 import type { Auth0Tokens, AylaTokens } from './tokens.js'
 
 import { refreshAuth0, refreshAyla } from './auth.js'
 import { aylaGetProperties, aylaListDevices, aylaSetProperty } from './ayla.js'
 import { isRateLimited, isUnauthorized } from './http.js'
-import { skegoxDiscover, skegoxGetProperties, skegoxSetProperty } from './skegox.js'
+import { parseMard } from './rooms.js'
+import { skegoxDiscover, skegoxGetMard, skegoxGetProperties, skegoxSetProperty } from './skegox.js'
 import { expiresWithin, readAuth0Tokens, readAylaTokens, writeAuth0Tokens, writeAylaTokens } from './tokens.js'
 
 /** Everything needed to address one vacuum on whichever API(s) it is on. */
@@ -34,6 +36,11 @@ export interface SharkClient {
    * Ayla may report.
    */
   getProperties: (vacuum: SharkVacuumRef, options?: { full?: boolean }) => Promise<SharkProps>
+  /**
+   * The current map's rooms with their app names, from the MARD file.
+   * Undefined when the vacuum is not on the SharkNinja API or has no MARD.
+   */
+  getRoomMap: (vacuum: SharkVacuumRef) => Promise<RoomMap | undefined>
   /** Write one property. Rejects if every route fails. */
   setProperty: (vacuum: SharkVacuumRef, name: string, value: unknown) => Promise<void>
 }
@@ -218,6 +225,13 @@ export function createSharkClient({ region, storageDir, log, fetch: fetchImpl = 
         }
       }
       return withAyla(token => aylaGetProperties(fetchImpl, region, token, vacuum.dsn))
+    },
+
+    async getRoomMap(vacuum) {
+      if (!vacuum.skegox) {
+        return undefined
+      }
+      return parseMard(await withAuth0(token => skegoxGetMard(fetchImpl, region, token, vacuum.skegox!)))
     },
 
     async setProperty(vacuum, name, value) {

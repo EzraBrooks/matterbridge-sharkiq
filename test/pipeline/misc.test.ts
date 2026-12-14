@@ -201,3 +201,28 @@ describe('nextDelay', () => {
     expect(nextDelay({ ...DOCKED, operationalState: S.EmptyingDustBin }, { kind: 'ok' }, intervals)).toBe(10_000)
   })
 })
+
+describe('areas from MARD rooms', () => {
+  it('keys ids on the robot id and labels with the app name', () => {
+    const [dining] = buildAreas([
+      { id: 'AZ_1', name: 'Dining Room' },
+    ])
+    expect(dining).toEqual({
+      areaId: areaIdForRoom('AZ_1'),
+      room: 'AZ_1',
+      label: 'Dining Room',
+    })
+    expect(toSupportedAreas([dining])[0].areaInfo.locationInfo).toMatchObject({
+      locationName: 'Dining Room',
+      areaType: CommonAreaNamespaceTag.Dining.tag,
+    })
+  })
+
+  it('keeps an area id when the room is renamed', () => {
+    expect(buildAreas([
+      { id: 'AZ_1', name: 'Dining' },
+    ])[0].areaId).toBe(buildAreas([
+      { id: 'AZ_1', name: 'Dining Room' },
+    ])[0].areaId)
+  })
+})

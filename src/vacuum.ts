@@ -36,6 +36,8 @@ export interface VacuumControllerOptions {
   endpoint: EndpointPort
   log: Log
   areas: AreaDef[]
+  /** Map id the areas belong to. */
+  mapId: string
   intervals: PollIntervals
   /** Properties from the initial (full) read. */
   initialProps: SharkProps
@@ -132,6 +134,7 @@ export function createVacuumController(options: VacuumControllerOptions): Vacuum
       state: pushed,
       selectedAreas: endpoint.getAttribute('serviceArea', 'selectedAreas') ?? [],
       areas,
+      mapId: options.mapId,
       roomCleanOptions: options.roomCleanOptions,
     })
 
