@@ -1,0 +1,13 @@
+{
+  "name": "matterbridge-sharkiq",
+  "type": "DynamicPlatform",
+  "version": "0.1.0",
+  "europe": false,
+  "vacuums": [],
+  "serverMode": true,
+  "pollIntervalIdle": 30,
+  "pollIntervalActive": 10,
+  "matrixRoomClean": false,
+  "debug": false,
+  "unregisterOnShutdown": false
+}
