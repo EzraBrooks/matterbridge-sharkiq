@@ -56,7 +56,7 @@ describe('newer-firmware readers', () => {
       AreasToClean_V3: '*',
     }
     expect(toMatter({ ...docked, Charging_Status: false }).operationalState).toBe(S.Docked)
-    expect(toMatter({ ...docked, Evacuating: true }).operationalState).toBe(S.EmptyingDustBin)
+    expect(toMatter({ ...docked, evacuate: 40 }).operationalState).toBe(S.EmptyingDustBin)
   })
 })
 
@@ -119,5 +119,46 @@ describe('mid-mission trip to empty the bin (RV2930, observed 19:45-19:48)', () 
     }
     expect(completions).toEqual([])
     expect(mission.active).toBe(true)
+  })
+})
+
+describe('end of mission (RV2930, observed 19:55-19:57)', () => {
+  const base = {
+    ...fixture('rv2930-cleaning'),
+    AreasToClean_V3: '*',
+    Evacuating: false,
+  }
+  it.each([
+    [
+      'returning, job cleared',
+      { ...base, Operating_Mode: 3, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}' },
+      S.SeekingCharger,
+      RUN_MODE.idle,
+    ],
+    [
+      'emptying (Evacuating false, evacuate 40)',
+      {
+        ...base,
+        Operating_Mode: 3,
+        Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}',
+        evacuate: 40,
+      },
+      S.EmptyingDustBin,
+      RUN_MODE.idle,
+    ],
+    [
+      'docked and charging',
+      {
+        ...base,
+        Operating_Mode: 3,
+        Operating_Mode_Ex: '{"operating_mode":3,"sys_st":13}',
+        evacuate: 0,
+        MissionComplete: true,
+      },
+      S.Charging,
+      RUN_MODE.idle,
+    ],
+  ])('%s', (_label, props, state, runMode) => {
+    expect(toMatter(props)).toMatchObject({ operationalState: state, runMode })
   })
 })

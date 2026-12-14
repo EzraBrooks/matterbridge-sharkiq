@@ -226,3 +226,17 @@ export function readCleaningParameters(props: SharkProps): { mopCapable: boolean
     return { mopCapable: false }
   }
 }
+
+/**
+ * Whether the dock is emptying the bin. `Evacuating` is unreliable on newer
+ * firmware: on the RV2930 it was true while *returning* to empty mid-mission,
+ * and stayed false through the end-of-mission emptying, while `evacuate` read
+ * 40 during both emptyings and 0 otherwise.
+ */
+export function isEvacuating(props: SharkProps): boolean {
+  const evacuate = readNumber(props[Properties.EVACUATE])
+  if (evacuate !== undefined) {
+    return evacuate > 0
+  }
+  return readFlag(props[Properties.EVACUATING]) === true
+}

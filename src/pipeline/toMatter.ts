@@ -6,7 +6,7 @@ import type { VacuumBattery, VacuumFault } from '../shark/readers.js'
 import { PowerSource, RvcOperationalState } from 'matterbridge/matter/clusters'
 
 import { CLEANING_MODES, OperatingModes, Properties, SystemStatus } from '../shark/properties.js'
-import { isJobActive, readBattery, readCleaningParameters, readFault, readFlag, readOperatingMode, readPowerMode, readSystemStatus, readWaterTank } from '../shark/readers.js'
+import { isEvacuating, isJobActive, readBattery, readCleaningParameters, readFault, readFlag, readOperatingMode, readPowerMode, readSystemStatus, readWaterTank } from '../shark/readers.js'
 import { cleanModeForPower, MOP_CLEAN_MODE, RUN_MODE } from './modes.js'
 
 const { OperationalState, ErrorState } = RvcOperationalState
@@ -73,7 +73,7 @@ export function operationalError(props: SharkProps, running: boolean): MatterSta
  * nothing conclusive, so the caller falls back to the older signals.
  */
 function stateFromSystemStatus(props: SharkProps): RvcOperationalState.OperationalState | undefined {
-  const evacuating = readFlag(props[Properties.EVACUATING]) === true
+  const evacuating = isEvacuating(props)
   switch (readSystemStatus(props)) {
     case SystemStatus.PAUSED: return OperationalState.Paused
     case SystemStatus.STOPPED_BY_ERROR: return OperationalState.Stopped
@@ -117,7 +117,7 @@ export function operationalState(props: SharkProps, hasError: boolean): RvcOpera
   const mode = readOperatingMode(props)
   const docked = readFlag(props[Properties.DOCKED_STATUS]) === true
   if (docked) {
-    if (readFlag(props[Properties.EVACUATING]) === true) {
+    if (isEvacuating(props)) {
       return OperationalState.EmptyingDustBin
     }
     return readBattery(props).charging
