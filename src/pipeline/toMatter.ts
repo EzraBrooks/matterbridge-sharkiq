@@ -181,14 +181,26 @@ export function reportedCleanMode(props: SharkProps, cleaning: boolean): number 
   }
 }
 
+/**
+ * Whether a mission is in progress, judged on the pre-error state so a
+ * vacuum that faults mid-clean still reads as Cleaning (with Error). A trip
+ * home to empty the bin or recharge before resuming is still part of the
+ * mission: the job is still set, or the robot says it will resume.
+ */
+export function isCleaning(props: SharkProps, preliminary: RvcOperationalState.OperationalState): boolean {
+  if (preliminary === OperationalState.Running || preliminary === OperationalState.Paused) {
+    return true
+  }
+  const midMission = isJobActive(props) || readFlag(props[Properties.RECHARGING_TO_RESUME]) === true
+  return midMission && (preliminary === OperationalState.SeekingCharger || preliminary === OperationalState.EmptyingDustBin)
+}
+
 export function toMatter(props: SharkProps): MatterState {
   const preliminary = operationalState(props, false)
   const running = preliminary === OperationalState.Running
   const error = operationalError(props, running)
   const state = operationalState(props, error.errorStateId !== ErrorState.NoError)
-  // Judged on the pre-error state, so a vacuum that faults mid-clean still
-  // reads as Cleaning (with Error) rather than Idle.
-  const cleaning = preliminary === OperationalState.Running || preliminary === OperationalState.Paused
+  const cleaning = isCleaning(props, preliminary)
   return {
     runMode: cleaning ? RUN_MODE.cleaning : RUN_MODE.idle,
     cleanMode: reportedCleanMode(props, cleaning),

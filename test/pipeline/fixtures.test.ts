@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { RvcOperationalState } from 'matterbridge/matter/clusters'
 import { describe, expect, it } from 'vitest'
 
+import { NO_MISSION, trackMission } from '../../src/pipeline/mission.js'
 import { cleanModeForPower, MOP_CLEAN_MODE, RUN_MODE } from '../../src/pipeline/modes.js'
 import { toMatter } from '../../src/pipeline/toMatter.js'
 import { isJobActive, readCleaningParameters, readModelAndSerial, readSystemStatus } from '../../src/shark/readers.js'
@@ -83,5 +84,40 @@ describe('reported clean mode on a mop model', () => {
     expect(toMatter(cleaning).cleanMode).toBe(cleanModeForPower(0))
     expect(toMatter({ ...cleaning, CleaningParameters: '{"Wet":1,"Dry":0,"Deep":0}' }).cleanMode).toBe(MOP_CLEAN_MODE.mop)
     expect(toMatter({ ...cleaning, CleaningParameters: '{"Wet":0,"Dry":0,"Deep":1}' }).cleanMode).toBe(MOP_CLEAN_MODE.vacuumAndMop)
+  })
+})
+
+describe('mid-mission trip to empty the bin (RV2930, observed 19:45-19:48)', () => {
+  const cleaning = fixture('rv2930-cleaning')
+  const returning = {
+    ...cleaning,
+    Operating_Mode: 3,
+    Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}',
+    Evacuating: true,
+  }
+  const emptying = { ...returning, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}', evacuate: 40 }
+
+  it('stays in the Cleaning run mode while going home to empty and emptying', () => {
+    expect(toMatter(returning)).toMatchObject({ operationalState: S.SeekingCharger, runMode: RUN_MODE.cleaning })
+    expect(toMatter(emptying)).toMatchObject({ operationalState: S.EmptyingDustBin, runMode: RUN_MODE.cleaning })
+  })
+
+  it('does not report the mission complete', () => {
+    let mission = NO_MISSION
+    const completions = []
+    for (const [t, props] of [
+      cleaning,
+      returning,
+      emptying,
+      cleaning,
+    ].entries()) {
+      const r = trackMission(mission, toMatter(props), t * 60_000)
+      mission = r.mission
+      if (r.completion) {
+        completions.push(r.completion)
+      }
+    }
+    expect(completions).toEqual([])
+    expect(mission.active).toBe(true)
   })
 })

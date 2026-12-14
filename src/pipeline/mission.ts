@@ -44,10 +44,15 @@ export interface Completion {
   pausedTime: number
 }
 
+/**
+ * States that end a mission. Not SeekingCharger or EmptyingDustBin: robots
+ * with evacuate-and-resume go home mid-mission to empty the bin and then
+ * carry on (observed on the RV2930), and a completion event there would be a
+ * false "cleaning finished" notification.
+ */
 const ENDED = new Set<number>([
   OperationalState.Docked,
   OperationalState.Charging,
-  OperationalState.EmptyingDustBin,
   OperationalState.Stopped,
 ])
 
