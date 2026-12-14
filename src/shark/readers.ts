@@ -132,11 +132,60 @@ export function readWaterTank(props: SharkProps): WaterTank {
 /** Model and serial from `Device_Serial_Num` ("<model> <serial>"), when reported. */
 export function readModelAndSerial(props: SharkProps): { model?: string, serial?: string } {
   const raw = props[Properties.DEVICE_SERIAL_NUMBER]
-  if (typeof raw !== 'string' || raw.trim() === '') {
-    return {}
+  const [fromSerialModel, serial] = typeof raw === 'string'
+    ? raw.trim().split(/\s+/)
+    : []
+  // Device_Model_Number is space-padded ("RV2820VEUS      ").
+  const modelNumber = props[Properties.DEVICE_MODEL_NUMBER]
+  const model = typeof modelNumber === 'string' && modelNumber.trim() !== ''
+    ? modelNumber.trim()
+    : fromSerialModel || undefined
+  return {
+    ...(model
+      ? { model }
+      : {}),
+    ...(serial
+      ? { serial }
+      : {}),
   }
-  const [model, serial] = raw.trim().split(/\s+/)
-  return { model, serial }
+}
+
+/**
+ * `sys_st` on newer firmware: from `Operating_Mode_Ex` (a JSON string like
+ * `{"operating_mode":6,"sys_st":6}`), else `robot_status`. Undefined on older
+ * firmware, where `robot_status` is absent or stuck at 0.
+ */
+export function readSystemStatus(props: SharkProps): number | undefined {
+  const ex = props[Properties.OPERATING_MODE_EX]
+  if (typeof ex === 'string' && ex.trim().startsWith('{')) {
+    try {
+      const status = readNumber((JSON.parse(ex) as { sys_st?: unknown }).sys_st)
+      if (status !== undefined) {
+        return status
+      }
+    } catch {}
+  }
+  if (ex === undefined) {
+    return undefined
+  }
+  const status = readNumber(props[Properties.ROBOT_STATUS])
+  return status === 0
+    ? undefined
+    : status
+}
+
+/** Whether `AreasToClean_V3` holds a job (as opposed to the idle placeholder `*`). */
+export function isJobActive(props: SharkProps): boolean {
+  const raw = props[Properties.AREAS_TO_CLEAN_V3]
+  if (typeof raw !== 'string' || !raw.trim().startsWith('{')) {
+    return false
+  }
+  try {
+    const job = JSON.parse(raw) as { areas_to_clean?: Record<string, unknown> }
+    return job.areas_to_clean !== undefined && Object.keys(job.areas_to_clean).length > 0
+  } catch {
+    return false
+  }
 }
 
 export function readFirmwareVersion(props: SharkProps): string | undefined {

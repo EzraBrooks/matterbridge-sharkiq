@@ -16,6 +16,39 @@ export const OperatingModes = {
   PAUSE: 1,
   START: 2,
   RETURN: 3,
+  /** Mapping run. */
+  EXPLORE: 4,
+  /** Reported (not written) by newer firmware during a room clean. */
+  ROOM_CLEAN: 6,
+  /** Mop-only clean, on mop-capable models. */
+  MOP: 7,
+  /** Vacuum then mop, on mop-capable models. */
+  VACUUM_AND_MOP: 8,
+} as const
+
+/** Operating modes that mean a clean is in progress. */
+export const CLEANING_MODES: readonly number[] = [
+  OperatingModes.START,
+  OperatingModes.EXPLORE,
+  OperatingModes.ROOM_CLEAN,
+  OperatingModes.MOP,
+  OperatingModes.VACUUM_AND_MOP,
+]
+
+/**
+ * `sys_st` from `Operating_Mode_Ex` (mirrored in `robot_status`) on newer
+ * firmware. Observed on an RV2930XEUS (and by shark2mqtt on a UR2850ZEUS).
+ * On these robots `DockedStatus`/`Charging_Status` can go hours without
+ * updating, so `sys_st` is the only trustworthy state.
+ */
+export const SystemStatus = {
+  PAUSED: 4,
+  STOPPED_BY_ERROR: 5,
+  CLEANING: 6,
+  RETURNING: 7,
+  DOCKED: 13,
+  /** On the dock doing something: pad prep at mission start, washing, filling, emptying. */
+  DOCK_ACTIVITY: 32,
 } as const
 
 /** Property names, without the Ayla `GET_`/`SET_` prefixes. */
@@ -37,11 +70,13 @@ export const Properties = {
   MOP_PLATE_ATTACHED: 'MopPlateAttached',
   NAV_MODULE_FW_VERSION: 'Nav_Module_FW_Version',
   OPERATING_MODE: 'Operating_Mode',
+  OPERATING_MODE_EX: 'Operating_Mode_Ex',
   POWER_MODE: 'Power_Mode',
   RECHARGE_RESUME: 'Recharge_Resume',
-  RECHARGING_TO_RESUME: 'Recharging_To_Resume',
+  RECHARGING_TO_RESUME: 'RechargingToResume',
   ROBOT_FIRMWARE_VERSION: 'Robot_Firmware_Version',
   ROBOT_ROOM_LIST: 'Robot_Room_List',
+  ROBOT_STATUS: 'robot_status',
   RSSI: 'RSSI',
   WATER_TANK_EMPTY: 'Water_Tank_Empty',
   WATER_TANK_INSTALLED: 'WaterTankInstalled',

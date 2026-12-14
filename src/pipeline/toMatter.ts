@@ -5,8 +5,8 @@ import type { VacuumBattery, VacuumFault } from '../shark/readers.js'
 
 import { PowerSource, RvcOperationalState } from 'matterbridge/matter/clusters'
 
-import { OperatingModes, Properties } from '../shark/properties.js'
-import { readBattery, readFault, readFlag, readOperatingMode, readPowerMode, readWaterTank } from '../shark/readers.js'
+import { CLEANING_MODES, OperatingModes, Properties, SystemStatus } from '../shark/properties.js'
+import { isJobActive, readBattery, readFault, readFlag, readOperatingMode, readPowerMode, readSystemStatus, readWaterTank } from '../shark/readers.js'
 import { cleanModeForPower, RUN_MODE } from './modes.js'
 
 const { OperationalState, ErrorState } = RvcOperationalState
@@ -69,16 +69,53 @@ export function operationalError(props: SharkProps, running: boolean): MatterSta
 }
 
 /**
- * The operational state, in priority order. Shark reports no explicit
- * "returning" or "charging on dock" states; they are inferred from
- * Operating_Mode, DockedStatus and Charging_Status.
+ * State from `sys_st`, on firmware that reports it. Undefined when it says
+ * nothing conclusive, so the caller falls back to the older signals.
+ */
+function stateFromSystemStatus(props: SharkProps): RvcOperationalState.OperationalState | undefined {
+  const evacuating = readFlag(props[Properties.EVACUATING]) === true
+  switch (readSystemStatus(props)) {
+    case SystemStatus.PAUSED: return OperationalState.Paused
+    case SystemStatus.STOPPED_BY_ERROR: return OperationalState.Stopped
+    case SystemStatus.CLEANING: return OperationalState.Running
+    case SystemStatus.RETURNING: return OperationalState.SeekingCharger
+    case SystemStatus.DOCKED:
+      if (evacuating) {
+        return OperationalState.EmptyingDustBin
+      }
+      return readBattery(props).charging
+        ? OperationalState.Charging
+        : OperationalState.Docked
+    case SystemStatus.DOCK_ACTIVITY:
+      if (evacuating) {
+        return OperationalState.EmptyingDustBin
+      }
+      // At mission start the robot reports dock activity (pad prep) and may
+      // then report nothing more until the next command: with a job set, it
+      // is out cleaning.
+      return isJobActive(props)
+        ? OperationalState.Running
+        : OperationalState.Docked
+    default: return undefined
+  }
+}
+
+/**
+ * The operational state, in priority order. Newer firmware reports `sys_st`
+ * (see {@link SystemStatus}); older firmware only has Operating_Mode,
+ * DockedStatus and Charging_Status, from which "returning" and "charging on
+ * dock" are inferred.
  */
 export function operationalState(props: SharkProps, hasError: boolean): RvcOperationalState.OperationalState {
-  const mode = readOperatingMode(props)
-  const docked = readFlag(props[Properties.DOCKED_STATUS]) === true
   if (hasError) {
     return OperationalState.Error
   }
+  const fromSystemStatus = stateFromSystemStatus(props)
+  if (fromSystemStatus !== undefined) {
+    return fromSystemStatus
+  }
+  const mode = readOperatingMode(props)
+  const docked = readFlag(props[Properties.DOCKED_STATUS]) === true
   if (docked) {
     if (readFlag(props[Properties.EVACUATING]) === true) {
       return OperationalState.EmptyingDustBin
@@ -87,9 +124,11 @@ export function operationalState(props: SharkProps, hasError: boolean): RvcOpera
       ? OperationalState.Charging
       : OperationalState.Docked
   }
+  if (mode !== undefined && CLEANING_MODES.includes(mode)) {
+    return OperationalState.Running
+  }
   switch (mode) {
     case OperatingModes.RETURN: return OperationalState.SeekingCharger
-    case OperatingModes.START: return OperationalState.Running
     // A paused Shark reports STOP (upstream #88).
     case OperatingModes.STOP: return OperationalState.Paused
     default: return OperationalState.Stopped

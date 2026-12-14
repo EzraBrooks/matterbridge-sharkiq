@@ -22,6 +22,13 @@ The design is two pure pipelines. Keep it that way:
   - Pure parsers of raw properties: `readers.ts`, `rooms.ts`.
   - Nothing in `src/shark/` imports matterbridge.
 
+## Shark API facts (verified on hardware, 2026-12-14)
+
+- Both test robots have migrated off Ayla: their Ayla data is months stale. Read live state from the SharkNinja ("skegox") API only.
+- Newer firmware (RV2930) reports `sys_st` in `Operating_Mode_Ex` (4 paused, 6 cleaning, 7 returning, 13 docked, 32 dock activity). Its `DockedStatus`/`Charging_Status` go stale for hours, and it reports `Operating_Mode` 6 during room cleans. Older firmware (RV2820) has no `sys_st` but keeps `DockedStatus` current.
+- `Operating_Mode` 1 (PAUSE) is ignored; pause with 0 (STOP). Resume with 2.
+- Test fixtures in `test/fixtures/` are sanitized real captures; their `_note` gives provenance.
+
 ## Matterbridge / Matter gotchas
 
 - Matterbridge runs the plugin's command handler *before* its own built-in logic and ignores its return value. Handlers must queue work rather than await the cloud.
