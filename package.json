@@ -41,7 +41,7 @@
     "matterbridge-sharkiq.schema.json"
   ],
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
@@ -50,15 +50,9 @@
     "lint:fix": "eslint . --fix",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepublishOnly": "npm run lint && npm test && npm run build"
-  },
-  "peerDependencies": {
-    "matterbridge": ">=3.11.0"
-  },
-  "peerDependenciesMeta": {
-    "matterbridge": {
-      "optional": true
-    }
+    "prepublishOnly": "npm run lint && npm test && npm run build",
+    "prepack": "node scripts/pack-manifest.mjs strip",
+    "postpack": "node scripts/pack-manifest.mjs restore"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",

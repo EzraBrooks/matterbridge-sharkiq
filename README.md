@@ -69,7 +69,7 @@ Shark's cloud has no push updates, so the state in your Matter controller can be
 ## Development
 
 ```sh
-npm install        # matterbridge is a devDependency for types and tests
+npm install        # matterbridge is a devDependency for types and tests (npm >= 11)
 npm test
 npm run lint
 npm run build
@@ -89,7 +89,9 @@ npm run build
 node scripts/dump.mjs --label docked     # signs in interactively the first time
 ```
 
-Matterbridge is declared as an **optional** peer dependency. That way npm never installs a second copy of matterbridge or matter.js inside the plugin; the plugin uses the host's copy.
+`matterbridge` is a devDependency only, for types and tests. Matterbridge refuses to load a plugin whose `package.json` lists `matterbridge` (or any `@matter`/`@matterbridge` package) in **any** dependency field, peer and dev included. So `npm pack` strips those entries from the packed manifest (`scripts/pack-manifest.mjs`, run as `prepack`/`postpack`). At runtime the plugin uses the host's matterbridge.
+
+To try a local build in Matterbridge, install the packed tarball rather than adding the repo directory, because the repo's own `package.json` still lists the devDependency.
 
 ## License
 

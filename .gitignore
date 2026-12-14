@@ -122,3 +122,4 @@ dist
 *.DS_Store
 # Shark tokens from scripts/dump.mjs
 .tokens/
+package.json.prepack

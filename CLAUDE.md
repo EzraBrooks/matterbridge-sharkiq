@@ -31,6 +31,8 @@ The design is two pure pipelines. Keep it that way:
 
 ## Matterbridge / Matter gotchas
 
+- Matterbridge rejects any plugin whose package.json names `matterbridge`, `@matter*` or `@matterbridge*` in any dependency field. The packed manifest is stripped by `scripts/pack-manifest.mjs`. Never add these as dependencies or peerDependencies.
+
 - Matterbridge runs the plugin's command handler *before* its own built-in logic and ignores its return value. Handlers must queue work rather than await the cloud.
 - Matterbridge applies run-mode and operational-state changes optimistically. The next poll corrects them.
 - Never set `errorStateLabel` or `operationalStateLabel` on standard ids; matter.js rejects registration.
