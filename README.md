@@ -12,10 +12,11 @@ It talks to SharkNinja's cloud. That means the older Ayla Networks service, plus
 |---|---|
 | Run mode **Idle / Cleaning** | Start (whole home or selected rooms), return to dock |
 | Clean mode **Eco / Normal / Max** | Suction power; can be changed mid-clean |
+| Clean mode **Mop / Vacuum & Mop** | On mop-capable models; applies to the next clean (whole home or rooms) |
 | Pause / Resume / Go home | Pause, resume, return to dock |
 | Operational state | Running, Paused, Seeking charger, Charging, Docked, **Emptying dust bin** (self-emptying docks), Error |
 | Errors | Shark error codes mapped to Matter errors (wheels or brush jammed, stuck, sensor obscured, bin missing, water tank empty, …) |
-| Service areas | Rooms from your SharkClean map, for room cleaning |
+| Service areas | Rooms from your SharkClean map, with the names you gave them, for room cleaning |
 | Battery | Percentage, charge level, charging state |
 | Identify | Plays the find-my-robot sound |
 | Completion event | "Cleaning finished" notification (Apple Home on iOS 18.4+) |
@@ -59,12 +60,22 @@ Tokens are stored in `~/Matterbridge/matterbridge-sharkiq/` and refresh automati
 
 Shark's cloud has no push updates, so the state in your Matter controller can be up to one poll interval behind. A poll also runs a few seconds after every command. If SharkNinja rate-limits the plugin, it backs off automatically.
 
+## Tested hardware
+
+| Model | Firmware generation | Verified |
+|---|---|---|
+| RV2820VEUS (self-emptying) | Older (no `sys_st`) | Start, pause, resume, dock, suction, room clean, state |
+| RV2930XEUS (self-emptying, mop) | Newer (`sys_st`) | Start, pause, resume, dock, mop, vacuum & mop, wet room clean, mid-mission bin emptying, state |
+
+Both test robots read live state from SharkNinja's newer API; their Ayla data was months stale.
+
 ## Known limitations
 
-- Room cleaning requires a vacuum that reports a room list (`Robot_Room_List`). Many models don't, and those expose a single "Everywhere" area.
-- Room-clean payloads were reverse-engineered from a single model upstream.
-- Identify (`Find_Device`) has not been confirmed on hardware.
-- Mop-specific cleaning modes are not exposed yet. The water tank is only reported as an error.
+- **Battery level is unreliable.** The newer API's `Battery_Capacity` telemetry read 100% for an entire 50-minute clean on the test robots.
+- **Eco vs Normal is unconfirmed.** `Power_Mode` 0 and 1 are both accepted. Upstream homebridge-sharkiq says 0 is Normal; shark2mqtt says 0 is Eco. This plugin follows upstream until someone checks against the SharkClean app.
+- Newer firmware sometimes reports only its mission-start state until something changes. A clean the plugin didn't start can briefly show as docked.
+- Robots without a MARD map file or `Robot_Room_List` expose a single "Everywhere" area.
+- Identify (`Find_Device`) is accepted by the API but whether the robot plays a sound hasn't been confirmed.
 
 ## Development
 

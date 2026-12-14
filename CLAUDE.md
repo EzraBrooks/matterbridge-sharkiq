@@ -26,7 +26,11 @@ The design is two pure pipelines. Keep it that way:
 
 - Both test robots have migrated off Ayla: their Ayla data is months stale. Read live state from the SharkNinja ("skegox") API only.
 - Newer firmware (RV2930) reports `sys_st` in `Operating_Mode_Ex` (4 paused, 6 cleaning, 7 returning, 13 docked, 32 dock activity). Its `DockedStatus`/`Charging_Status` go stale for hours, and it reports `Operating_Mode` 6 during room cleans. Older firmware (RV2820) has no `sys_st` but keeps `DockedStatus` current.
-- `Operating_Mode` 1 (PAUSE) is ignored; pause with 0 (STOP). Resume with 2.
+- `Operating_Mode` 1 (PAUSE) is ignored; pause with 0 (STOP). Resume with 2. Mop models also take 7 (mop) and 8 (vacuum and mop); 8 is ignored while the robot is still docking.
+- Writing `AreasToClean_V3` alone starts a room clean; its `cleantype` (`dry`/`wet`/`deep`) picks vacuum, mop or both. The robot resets it to `*` when the mission ends.
+- Bin emptying: trust `evacuate` > 0, not `Evacuating`. Robots with evacuate-and-resume go home mid-mission to empty, then continue.
+- Room names come from the MARD property file (`property-files?properties=MARD`), not `Robot_Room_List`.
+- `Battery_Capacity` telemetry on the newer API was stuck at 100% for a whole clean.
 - Test fixtures in `test/fixtures/` are sanitized real captures; their `_note` gives provenance.
 
 ## Matterbridge / Matter gotchas
