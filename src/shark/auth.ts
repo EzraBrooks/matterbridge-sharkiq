@@ -1,185 +1,193 @@
-import type { Logger } from 'homebridge'
+// Derived from homebridge-sharkiq (https://github.com/homebridge-plugins/homebridge-sharkiq),
+// Copyright Bubba8291 and contributors, Apache-2.0. Modified for matterbridge-sharkiq:
+// split into pure functions, cryptographic PKCE randomness, callback `state`
+// verification, and token refresh moved here from the API clients.
 
-import { join } from 'node:path'
+import type { Buffer } from 'node:buffer'
 
-import { generateURL, getAuthData, getOAuthData, removeFile, setAuth0Data, setAuthData } from './config.js'
-import { global_vars } from './sharkiq-js/const.js'
-import { addSeconds } from './utils.js'
+import type { Region } from './const.js'
+import type { Fetch } from './http.js'
+import type { Auth0Tokens, AylaTokens, PkceState } from './tokens.js'
 
-interface LoginLogger {
-  debug: (message: string, ...parameters: any[]) => void
+import { createHash, randomBytes } from 'node:crypto'
+
+import { REGIONS } from './const.js'
+import { requestJson, SharkHttpError } from './http.js'
+import { expiryFromNow } from './tokens.js'
+
+/** Fresh PKCE state. Uses a CSPRNG (upstream used Math.random). */
+export function createPkce(random: (size: number) => Buffer = randomBytes): PkceState {
+  const state = random(32).toString('base64url')
+  const code_verify = random(32).toString('base64url')
+  const code_challenge = createHash('sha256').update(code_verify).digest('base64url')
+  return { state, code_verify, code_challenge }
+}
+
+/** The SharkNinja sign-in URL for a PKCE state. */
+export function buildAuthorizeUrl(region: Region, pkce: PkceState): string {
+  const oauth = REGIONS[region].auth0
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: oauth.clientId,
+    state: pkce.state,
+    scope: oauth.scopes,
+    redirect_uri: oauth.redirectUri,
+    code_challenge: pkce.code_challenge,
+    code_challenge_method: 'S256',
+    ui_locales: 'en',
+  })
+  // auth0Client is already base64 and was sent unencoded upstream; keep it so.
+  return `${oauth.authUrl}?${params.toString()}&auth0Client=${oauth.auth0Client}`
+}
+
+/**
+ * Accept what a user pastes after signing in: the full
+ * `com.sharkninja.shark://...callback?code=...&state=...` URL, or just the code.
+ */
+export function parseCallback(input: string): { code: string, state?: string } {
+  const trimmed = input.trim()
+  if (trimmed === '') {
+    throw new Error('Nothing was pasted. Paste the callback URL (or code) from the sign-in page.')
+  }
+  if (!trimmed.includes('://') && !trimmed.includes('code=')) {
+    return { code: trimmed }
+  }
+  const query = trimmed.includes('?')
+    ? trimmed.slice(trimmed.indexOf('?') + 1)
+    : trimmed
+  const params = new URLSearchParams(query.split('#')[0])
+  const code = params.get('code')
+  if (!code) {
+    const error = params.get('error_description') ?? params.get('error')
+    throw new Error(error
+      ? `SharkNinja sign-in failed: ${error}`
+      : 'No "code" found in the pasted URL. Copy the full URL the sign-in page redirected to.')
+  }
+  return { code, state: params.get('state') ?? undefined }
 }
 
 /**
  * Turn a failed token exchange into something a user can act on.
  *
- * A 403 here is by far the most common failure and it almost never means what
- * the bare status suggests. The login code is single-use and short-lived, so
- * it is already spent if the SharkClean app opened the callback (it treats it
- * as an Alexa-style account link, consuming the code and showing a "Linking
- * Error"), and it is stale if the sign-in happened a while ago or against an
- * older login URL. Reported repeatedly in #84 and #85, where the bare
- * `HTTP 403` sent people looking for a problem with their account.
+ * A 403 here almost never means what the bare status suggests. The login code
+ * is single-use and short-lived, so it is already spent if the SharkClean app
+ * opened the callback (it treats it as an account link, consuming the code and
+ * showing a "Linking Error"), and stale if the sign-in happened a while ago
+ * (upstream #84, #85).
  */
 export function describeTokenExchangeFailure(status: number): string {
   if (status === 403 || status === 401) {
-    return `Unable to get token data. HTTP ${status} - this usually means the login code has already been used or has expired, rather than a problem with your account. `
-      + 'Generate a fresh login URL, sign in again, and exchange the new code straight away. '
-      + 'If the SharkClean app opened when you accepted, it consumed the code - use a browser on a computer that does not have the app installed.'
+    return `Sign-in failed (HTTP ${status}). This usually means the login code was already used or has expired, not a problem with your account. `
+      + 'Generate a fresh login URL, sign in again, and paste the new callback URL straight away. '
+      + 'If the SharkClean app opened when you signed in, it consumed the code - use a browser on a device without the app installed.'
   }
-  return `Unable to get token data. HTTP ${status}`
+  return `Sign-in failed (HTTP ${status}).`
 }
 
-export async function exchangeOAuthCodeForAuthTokens(
-  auth_file: string,
-  oauth_file: string,
-  code: string,
-  europe = false,
-  app_id?: string,
-  app_secret?: string,
-  log?: LoginLogger,
-): Promise<void> {
-  const oauthConfig = europe ? global_vars.EU_OAUTH : global_vars.OAUTH
-  const loginUrl = europe ? global_vars.EU_LOGIN_URL : global_vars.LOGIN_URL
-  const resolvedAppId = app_id || (europe ? global_vars.EU_SHARK_APP_ID : global_vars.SHARK_APP_ID)
-  const resolvedAppSecret = app_secret || (europe ? global_vars.EU_SHARK_APP_SECRET : global_vars.SHARK_APP_SECRET)
-  const oAuthData = await getOAuthData(oauth_file)
-
-  const data = {
-    grant_type: 'authorization_code',
-    client_id: oauthConfig.CLIENT_ID,
-    code,
-    code_verifier: oAuthData.code_verify,
-    redirect_uri: oauthConfig.REDIRECT_URI,
-  }
-
-  const reqData = {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Auth0-Client': oauthConfig.AUTH0_CLIENT,
-    },
-    body: JSON.stringify(data),
-  }
-  // Report what was sent, never the values. This body carries the PKCE code
-  // verifier and the single-use authorization code; the responses below carry the
-  // id, access and refresh tokens. Anyone turning debug on to troubleshoot a login
-  // - exactly when these fire - and then pasting the log into a GitHub issue used
-  // to publish a working refresh token for their SharkNinja account, and a refresh
-  // token is long lived.
-  log?.debug('Request Data keys:', Object.keys(data).join(', '))
-
-  const response = await fetch(oauthConfig.TOKEN_URL, reqData)
-  if (!response.ok) {
-    return Promise.reject(new Error(describeTokenExchangeFailure(response.status)))
-  }
-  const tokenData = await response.json() as { id_token: string, refresh_token?: string, expires_in?: number }
-  log?.debug('Token Data received:', [
-    `id_token: ${tokenData.id_token ? 'present' : 'missing'}`,
-    `refresh_token: ${tokenData.refresh_token ? 'present' : 'missing'}`,
-    `expires_in: ${tokenData.expires_in ?? 'not given'}`,
-  ].join(', '))
-
-  // Keep the Auth0 token set too - the newer SharkNinja device API signs its
-  // requests with the id_token directly, and the refresh token lets the
-  // plugin renew it without another browser sign-in
-  if (tokenData.refresh_token) {
-    const auth0File = join(auth_file, '..', global_vars.AUTH0_FILE)
-    await setAuth0Data(auth0File, {
-      id_token: tokenData.id_token,
-      refresh_token: tokenData.refresh_token,
-      expiration: addSeconds(new Date(), tokenData.expires_in ?? 3600),
-    }).catch(() => undefined)
-  }
-
-  const reqData2 = {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      app_id: resolvedAppId,
-      app_secret: resolvedAppSecret,
-      token: tokenData.id_token,
-    }),
-  // eslint-disable-next-line no-undef -- RequestInit is a global DOM type validated by tsc
-  } as RequestInit
-
-  const response2 = await fetch(`${loginUrl}/api/v1/token_sign_in`, reqData2)
-  if (!response2.ok) {
-    return Promise.reject(new Error(`Unable to get authorization tokens. HTTP ${response2.status}`))
-  }
-
-  const aylaTokenData = await response2.json() as { expires_in: number } & Record<string, any>
-  const dateNow = new Date()
-  aylaTokenData.expiration = addSeconds(dateNow, aylaTokenData.expires_in)
-  log?.debug('Setting auth data...', [
-    `access_token: ${aylaTokenData.access_token ? 'present' : 'missing'}`,
-    `refresh_token: ${aylaTokenData.refresh_token ? 'present' : 'missing'}`,
-    `expiration: ${aylaTokenData.expiration}`,
-  ].join(', '))
-
-  await setAuthData(auth_file, aylaTokenData as unknown as import('./type').AuthData)
-  await removeFile(oauth_file).catch(() => undefined)
+interface Auth0TokenResponse {
+  id_token: string
+  refresh_token?: string
+  expires_in?: number
 }
 
-export class Login {
-  public log: Logger
-  public auth_file: string
-  public oauth_file: string
-  public app_id: string
-  public app_secret: string
-  public oAuthCode: string
-  public europe: boolean
+interface AylaTokenResponse {
+  access_token: string
+  refresh_token: string
+  expires_in: number
+}
 
-  constructor(log: Logger, auth_file: string, oauth_file: string, oAuthCode: string, europe = false, app_id?: string, app_secret?: string) {
-    this.log = log
-    this.auth_file = auth_file
-    this.oauth_file = oauth_file
-    this.oAuthCode = oAuthCode
-    this.europe = europe
-    this.app_id = app_id || (europe ? global_vars.EU_SHARK_APP_ID : global_vars.SHARK_APP_ID)
-    this.app_secret = app_secret || (europe ? global_vars.EU_SHARK_APP_SECRET : global_vars.SHARK_APP_SECRET)
+/** Trade an Auth0 id_token for an Ayla session. */
+async function aylaSignIn(fetchImpl: Fetch, region: Region, idToken: string): Promise<AylaTokens> {
+  const { ayla } = REGIONS[region]
+  const data: AylaTokenResponse = await requestJson(fetchImpl, `${ayla.loginUrl}/api/v1/token_sign_in`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ app_id: ayla.appId, app_secret: ayla.appSecret, token: idToken }),
+  }, 'Ayla sign-in')
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token,
+    expiration: expiryFromNow(data.expires_in),
   }
+}
 
-  public async checkLogin(): Promise<void> {
-    try {
-      await getAuthData(this.auth_file)
-      this.log.debug('Already logged in to Shark')
-    } catch {
-      this.log.debug('Not logged in to Shark')
-      // OAuth is the only login this plugin implements. There used to be an
-      // email/password branch here as well, but the caller has only ever passed
-      // empty strings for those, so it could not run - and the message it would
-      // have printed, that browser login is disabled on this platform, was not
-      // true of any platform.
-      if (this.oAuthCode === '') {
-        try {
-          const url = await generateURL(this.oauth_file, this.europe)
-          return Promise.reject(new Error(`Please login to Shark using the following URL: ${url}`))
-        } catch (error) {
-          return Promise.reject(error)
-        }
-      } else {
-        try {
-          await this.loginCallback(this.oAuthCode)
-        } catch (error) {
-          this.log.warn('OAuth data not found with OAuth code set. Please clear the OAuth code and try again.')
-          return Promise.reject(error)
-        }
-      }
+/**
+ * Exchange the authorization code from the sign-in callback for Auth0 and
+ * Ayla tokens. Never logs token values.
+ */
+export async function exchangeCode(
+  fetchImpl: Fetch,
+  region: Region,
+  pkce: PkceState,
+  callback: { code: string, state?: string },
+): Promise<{ auth0: Auth0Tokens, ayla: AylaTokens }> {
+  if (callback.state !== undefined && callback.state !== pkce.state) {
+    throw new Error('The pasted callback URL belongs to a different sign-in attempt. Generate a fresh login URL and try again.')
+  }
+  const oauth = REGIONS[region].auth0
+  let tokenData: Auth0TokenResponse
+  try {
+    tokenData = await requestJson(fetchImpl, oauth.tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Auth0-Client': oauth.auth0Client },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        client_id: oauth.clientId,
+        code: callback.code,
+        code_verifier: pkce.code_verify,
+        redirect_uri: oauth.redirectUri,
+      }),
+    }, 'Auth0 token exchange')
+  } catch (error) {
+    if (error instanceof SharkHttpError && error.status !== 0) {
+      throw new SharkHttpError(error.status, describeTokenExchangeFailure(error.status))
     }
+    throw error
   }
+  if (!tokenData?.id_token || !tokenData.refresh_token) {
+    throw new Error('Sign-in response did not include the expected tokens.')
+  }
+  const auth0: Auth0Tokens = {
+    id_token: tokenData.id_token,
+    refresh_token: tokenData.refresh_token,
+    expiration: expiryFromNow(tokenData.expires_in),
+  }
+  const ayla = await aylaSignIn(fetchImpl, region, auth0.id_token)
+  return { auth0, ayla }
+}
 
-  private async loginCallback(code: string): Promise<void> {
-    await exchangeOAuthCodeForAuthTokens(
-      this.auth_file,
-      this.oauth_file,
-      code,
-      this.europe,
-      this.app_id,
-      this.app_secret,
-      this.log,
-    )
+/** Refresh the Auth0 id_token. Keeps the old refresh token if none is returned. */
+export async function refreshAuth0(fetchImpl: Fetch, region: Region, tokens: Auth0Tokens): Promise<Auth0Tokens> {
+  const oauth = REGIONS[region].auth0
+  const data: Auth0TokenResponse = await requestJson(fetchImpl, oauth.tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Auth0-Client': oauth.auth0Client },
+    body: JSON.stringify({
+      grant_type: 'refresh_token',
+      client_id: oauth.clientId,
+      refresh_token: tokens.refresh_token,
+    }),
+  }, 'Auth0 token refresh')
+  return {
+    id_token: data.id_token,
+    refresh_token: data.refresh_token ?? tokens.refresh_token,
+    expiration: expiryFromNow(data.expires_in),
+  }
+}
+
+/** Refresh an Ayla session. */
+export async function refreshAyla(fetchImpl: Fetch, region: Region, tokens: AylaTokens): Promise<AylaTokens> {
+  const { ayla } = REGIONS[region]
+  const data: AylaTokenResponse = await requestJson(fetchImpl, `${ayla.loginUrl}/users/refresh_token.json`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+    body: JSON.stringify({
+      user: { refresh_token: tokens.refresh_token },
+    }),
+  }, 'Ayla token refresh')
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token ?? tokens.refresh_token,
+    expiration: expiryFromNow(data.expires_in),
   }
 }

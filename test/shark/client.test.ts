@@ -1,237 +1,309 @@
-import { Buffer } from 'node:buffer'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import type { SharkVacuumRef } from '../../src/shark/client.js'
+
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 
-import { SkegoxApi } from './skegox_api.js'
+import { createSharkClient, NotSignedInError } from '../../src/shark/client.js'
+import { TOKEN_FILES } from '../../src/shark/const.js'
+import { fakeJwt, fakeLog, routeFetch } from '../helpers.js'
 
-const log = {
-  debug: vi.fn(),
-  info: vi.fn(),
-  warn: vi.fn(),
-  error: vi.fn(),
-} as any
+const inAnHour = () => new Date(Date.now() + 3600_000).toISOString()
 
-function fakeJwt(sub: string): string {
-  const payload = Buffer.from(JSON.stringify({ sub })).toString('base64url')
-  return `header.${payload}.signature`
+let dir: string
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'sharkiq-test-'))
+})
+
+async function signIn(which: { ayla?: boolean, auth0?: boolean } = { ayla: true, auth0: true }, expiration = inAnHour()) {
+  if (which.ayla) {
+    await writeFile(join(dir, TOKEN_FILES.ayla), JSON.stringify({ access_token: 'a-1', refresh_token: 'ar-1', expiration }))
+  }
+  if (which.auth0) {
+    await writeFile(join(dir, TOKEN_FILES.auth0), JSON.stringify({
+      id_token: fakeJwt('auth0|u1'),
+      refresh_token: 'r-1',
+      expiration,
+    }))
+  }
 }
 
-function writeAuth0File(dir: string, msUntilExpiry = 3600 * 1000): string {
-  const file = join(dir, '.sharkiq_auth0.json')
-  writeFileSync(file, JSON.stringify({
-    id_token: fakeJwt('auth0|user123'),
-    refresh_token: 'refresh-1',
-    expiration: new Date(Date.now() + msUntilExpiry),
-  }))
-  return file
+const AYLA_ONLY: SharkVacuumRef = {
+  dsn: 'AC000W1',
+  name: 'Upstairs',
+  model: 'RV1001',
+  onAyla: true,
 }
+const BOTH: SharkVacuumRef = {
+  ...AYLA_ONLY,
+  skegox: { deviceId: 'dev1', householdId: 'hh1', connected: true },
+}
+const NEW_ONLY: SharkVacuumRef = { ...BOTH, onAyla: false }
 
-// A fetch stub that answers the discovery, command and token-refresh routes
-function stubFetch(overrides: { failFirstPatch?: boolean } = {}): ReturnType<typeof vi.fn> {
-  let patchCount = 0
-  const mock = vi.fn(async (url: string, options: any = {}) => {
-    const ok = (data: unknown) => ({
-      ok: true,
-      status: 200,
-      json: async () => data,
-      text: async () => '',
+describe('createSharkClient', () => {
+  it('reports no credentials, and refuses requests, before sign-in', async () => {
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch: routeFetch([]).fetch,
     })
-    if (url.includes('/oauth/token')) {
-      return ok({
-        id_token: fakeJwt('auth0|user123'),
-        refresh_token: 'refresh-2',
-        expires_in: 3600,
-      })
-    }
-    if (url.includes('/householdsEndUser')) {
-      return ok({
-        households: ['HH1'],
-      })
-    }
-    if (url.includes('/users/user123')) {
-      return ok({
-        items: [
-          { deviceId: 'SND1' },
-        ],
-      })
-    }
-    if (url.includes('/devices/SND1') && options.method === 'GET') {
-      return ok({
-        registry: { Battery_Serial_Num: 'DSN123-SND1' },
-        telemetry: { Battery_Capacity: 88 },
-        shadow: {
-          properties: {
-            reported: {
-              Operating_Mode: { value: 2 },
-              DockedStatus: 0,
+    expect(await client.hasCredentials()).toBe(false)
+    await expect(client.getProperties(AYLA_ONLY)).rejects.toBeInstanceOf(NotSignedInError)
+  })
+
+  it('merges the Ayla and SharkNinja device lists by DSN', async () => {
+    await signIn()
+    const { fetch } = routeFetch([
+      {
+        match: '/apiv1/devices.json',
+        respond: () => ({
+          body: [
+            {
+              device: { dsn: 'ac000w1', product_name: 'Upstairs', oem_model: 'RV1001' },
+            },
+          ],
+        }),
+      },
+      {
+        match: '/householdsEndUser',
+        respond: () => ({
+          body: {
+            households: ['hh1'],
+          },
+        }),
+      },
+      {
+        match: '/users/u1',
+        respond: () => ({
+          body: [
+            { deviceId: 'dev1' },
+            { deviceId: 'dev2' },
+          ],
+        }),
+      },
+      {
+        match: '/devices/dev1',
+        respond: () => ({
+          body: {
+            registry: { Battery_Serial_Num: 'AC000W1-dev1' },
+            connectivityStatus: { connected: true },
+          },
+        }),
+      },
+      {
+        match: '/devices/dev2',
+        respond: () => ({
+          body: {
+            registry: { Battery_Serial_Num: 'AC000W2-dev2', Product_Name: 'Downstairs' },
+          },
+        }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    expect(await client.listVacuums()).toEqual([
+      {
+        dsn: 'AC000W1',
+        name: 'Upstairs',
+        model: 'RV1001',
+        onAyla: true,
+        skegox: { deviceId: 'dev1', householdId: 'hh1', connected: true },
+      },
+      {
+        dsn: 'AC000W2',
+        name: 'Downstairs',
+        model: '',
+        onAyla: false,
+        skegox: { deviceId: 'dev2', householdId: 'hh1', connected: false },
+      },
+    ])
+  })
+
+  it('refreshes the Ayla session once on a 401 and persists the new tokens', async () => {
+    await signIn({ ayla: true })
+    let reads = 0
+    const { fetch } = routeFetch([
+      {
+        match: '/properties.json',
+        respond: () => (++reads === 1
+          ? { status: 401 }
+          : {
+              body: [
+                {
+                  property: { name: 'GET_Operating_Mode', value: 2 },
+                },
+              ],
+            }),
+      },
+      {
+        method: 'POST',
+        match: '/users/refresh_token.json',
+        respond: () => ({
+          body: { access_token: 'a-2', refresh_token: 'ar-2', expires_in: 86400 },
+        }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    expect(await client.getProperties(AYLA_ONLY)).toEqual({ Operating_Mode: 2 })
+    expect(JSON.parse(await readFile(join(dir, TOKEN_FILES.ayla), 'utf8')).access_token).toBe('a-2')
+  })
+
+  it('refreshes an Auth0 token proactively when it is about to expire', async () => {
+    await signIn({ auth0: true }, new Date(Date.now() + 30_000).toISOString())
+    const { fetch, calls } = routeFetch([
+      {
+        method: 'POST',
+        match: '/oauth/token',
+        respond: () => ({
+          body: {
+            id_token: fakeJwt('auth0|u1'),
+            expires_in: 3600,
+          },
+        }),
+      },
+      {
+        match: '/devices/dev1',
+        respond: () => ({
+          body: {
+            shadow: {
+              properties: {
+                reported: { Operating_Mode: 0 },
+              },
             },
           },
-        },
-        connectivityStatus: { connected: true },
-      })
-    }
-    if (options.method === 'PATCH') {
-      patchCount += 1
-      if (overrides.failFirstPatch && patchCount === 1) {
-        return {
-          ok: false,
-          status: 401,
-          json: async () => ({}),
-          text: async () => 'expired',
-        }
-      }
-      return ok({})
-    }
-    return {
-      ok: false,
-      status: 404,
-      json: async () => ({}),
-      text: async () => 'not found',
-    }
-  })
-  vi.stubGlobal('fetch', mock)
-  return mock
-}
-
-describe('skegoxApi', () => {
-  let dir: string
-
-  beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'skegox-test-'))
+        }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    await client.getProperties(NEW_ONLY)
+    expect(calls.map(c => c.init.method ?? 'GET')).toEqual(['POST', 'GET'])
+    // Auth0 did not rotate the refresh token, so the old one is kept
+    expect(JSON.parse(await readFile(join(dir, TOKEN_FILES.auth0), 'utf8')).refresh_token).toBe('r-1')
   })
 
-  afterEach(() => {
-    vi.unstubAllGlobals()
-    vi.clearAllMocks()
-  })
-
-  it('discovers the household and maps vacuums by their Ayla DSN', async () => {
-    stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await expect(api.init()).resolves.toBe(1)
-    expect(api.available('DSN123')).toBe(true)
-    expect(api.available(' dsn123 ')).toBe(true)
-    expect(api.available('OTHER')).toBe(false)
-  })
-
-  it('names a vacuum the registry has no name for, rather than calling it "unnamed"', async () => {
-    // One24th's RV761 (#91) came back with no Product_Name, no name and no
-    // Model_Number. Since these vacuums are now what the accessory is built
-    // from, "unnamed" would have become its name in HomeKit for good.
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      const ok = (data: unknown) => ({
-        ok: true,
-        status: 200,
-        json: async () => data,
-        text: async () => '',
-      })
-      if (url.includes('/householdsEndUser')) {
-        return ok({
-          households: ['HH1'],
-        })
-      }
-      if (url.includes('/users/user123')) {
-        return ok({
-          items: [
-            { deviceId: 'SND00000ABCD' },
+  it('reads live state from the newer API and overlays it on Ayla metadata for a full read', async () => {
+    await signIn()
+    const { fetch } = routeFetch([
+      {
+        match: '/devices/dev1',
+        respond: () => ({
+          body: {
+            shadow: {
+              properties: {
+                reported: { Operating_Mode: 2 },
+              },
+            },
+          },
+        }),
+      },
+      {
+        match: '/properties.json',
+        respond: () => ({
+          body: [
+            {
+              property: { name: 'GET_Operating_Mode', value: 0 },
+            },
+            {
+              property: { name: 'GET_Robot_Room_List', value: 'M:Kitchen' },
+            },
           ],
-        })
-      }
-      if (url.includes('/devices/SND00000ABCD')) {
-        return ok({
-          registry: { Battery_Serial_Num: 'DSN123-SND00000ABCD' },
-          connectivityStatus: { connected: true },
-        })
-      }
-      return {
-        ok: false,
-        status: 404,
-        json: async () => ({}),
-        text: async () => 'not found',
-      }
-    }))
-
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-
-    const [device] = api.listDevices()
-    expect(device.name).not.toBe('unnamed')
-    expect(device.name).toBe('Shark ABCD')
+        }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    expect(await client.getProperties(BOTH)).toEqual({ Operating_Mode: 2 })
+    expect(await client.getProperties(BOTH, { full: true })).toEqual({ Operating_Mode: 2, Robot_Room_List: 'M:Kitchen' })
   })
 
-  it('sends commands as a desired-state shadow patch', async () => {
-    const fetchMock = stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    await api.setProperty('dsn123', 'Operating_Mode', 2)
-
-    const patch = fetchMock.mock.calls.find(([, options]) => options?.method === 'PATCH')
-    expect(patch).toBeDefined()
-    expect(patch![0]).toContain('/devicesEndUserController/HH1/devices/SND1')
-    expect(JSON.parse(patch![1].body)).toEqual({
+  it('writes through the newer API, falling back to Ayla on failure', async () => {
+    await signIn()
+    const { fetch, calls } = routeFetch([
+      {
+        method: 'PATCH',
+        match: '/devices/dev1',
+        respond: () => ({ status: 500 }),
+      },
+      {
+        method: 'POST',
+        match: '/SET_Operating_Mode/datapoints.json',
+        respond: () => ({ status: 201, body: {} }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    await client.setProperty(BOTH, 'Operating_Mode', 2)
+    expect(calls.map(c => c.init.method)).toEqual(['PATCH', 'POST'])
+    expect(JSON.parse(String(calls[0].init.body))).toEqual({
       shadow: {
         properties: {
           desired: { Operating_Mode: 2 },
         },
       },
     })
+    expect(JSON.parse(String(calls[1].init.body))).toEqual({
+      datapoint: { value: 2 },
+    })
   })
 
-  it('refreshes an expired token first and stores the rotated refresh token', async () => {
-    const fetchMock = stubFetch()
-    const file = writeAuth0File(dir, -1000)
-    const api = new SkegoxApi(log, file)
-    await api.init()
-
-    expect(fetchMock.mock.calls[0][0]).toContain('/oauth/token')
-    const saved = JSON.parse(readFileSync(file, 'utf8'))
-    expect(saved.refresh_token).toBe('refresh-2')
+  it('rejects a failed write instead of swallowing it', async () => {
+    await signIn()
+    const { fetch } = routeFetch([
+      {
+        method: 'PATCH',
+        match: '/devices/dev1',
+        respond: () => ({ status: 500 }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    await expect(client.setProperty(NEW_ONLY, 'Operating_Mode', 2)).rejects.toThrow(/HTTP 500/)
   })
 
-  it('retries a command once with a fresh token after a 401', async () => {
-    const fetchMock = stubFetch({ failFirstPatch: true })
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    await api.setProperty('DSN123', 'Operating_Mode', 2)
-
-    const patches = fetchMock.mock.calls.filter(([, options]) => options?.method === 'PATCH')
-    expect(patches).toHaveLength(2)
-    const refreshes = fetchMock.mock.calls.filter(([url]) => url.includes('/oauth/token'))
-    expect(refreshes).toHaveLength(1)
-  })
-
-  it('rejects init when no token set is stored', async () => {
-    stubFetch()
-    const api = new SkegoxApi(log, join(dir, 'missing.json'))
-    await expect(api.init()).rejects.toThrow()
-  })
-
-  it('rejects a command for an unmapped vacuum', async () => {
-    stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    await expect(api.setProperty('UNKNOWN', 'Operating_Mode', 2)).rejects.toThrow('not mapped')
-  })
-
-  it('reads live state keyed by clean property names', async () => {
-    stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    const values = await api.getPropertyValues('DSN123')
-    expect(values.Battery_Capacity).toBe(88)
-    expect(values.Operating_Mode).toBe(2)
-    expect(values.DockedStatus).toBe(0)
-  })
-
-  it('describes the shadow state for a mapped vacuum', async () => {
-    stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    const state = await api.describeState('DSN123')
-    expect(state).toContain('desired Operating_Mode=')
-    expect(state).toContain('connected=')
+  it('does not fall back to Ayla when rate limited', async () => {
+    await signIn()
+    const { fetch, calls } = routeFetch([
+      {
+        match: '/devices/dev1',
+        respond: () => ({ status: 429 }),
+      },
+    ])
+    const client = createSharkClient({
+      region: 'us',
+      storageDir: dir,
+      log: fakeLog(),
+      fetch,
+    })
+    await expect(client.getProperties(BOTH)).rejects.toMatchObject({ status: 429 })
+    expect(calls).toHaveLength(1)
   })
 })

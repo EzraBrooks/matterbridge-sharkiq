@@ -1,109 +1,82 @@
-import type { Auth0Data, AuthData, OAuthData } from './type'
+// Derived from homebridge-sharkiq (https://github.com/homebridge-plugins/homebridge-sharkiq),
+// Copyright Bubba8291 and contributors, Apache-2.0. Modified for matterbridge-sharkiq:
+// token files live in a caller-supplied directory and are written owner-only.
 
-import crypto from 'node:crypto'
-import { promises as fs } from 'node:fs'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 
-import { global_vars } from './sharkiq-js/const.js'
+import { TOKEN_FILES } from './const.js'
 
-export async function getAuthData(authFilePath: string): Promise<AuthData> {
+/** Ayla session tokens. `expiration` is an ISO date string. */
+export interface AylaTokens {
+  access_token: string
+  refresh_token: string
+  expiration: string
+}
+
+/** Auth0 tokens; the newer (skegox) API is authenticated with the id_token. */
+export interface Auth0Tokens {
+  id_token: string
+  refresh_token: string
+  expiration: string
+}
+
+/** PKCE state for an in-progress browser sign-in. */
+export interface PkceState {
+  state: string
+  code_verify: string
+  code_challenge: string
+}
+
+async function readJson<T>(path: string): Promise<T | undefined> {
   try {
-    const data = await fs.readFile(authFilePath, 'utf8')
-    const authData = JSON.parse(data)
-    return authData
-  } catch (error) {
-    return Promise.reject(new Error(`Error reading OAuth data: ${error}`))
+    return JSON.parse(await readFile(path, 'utf8')) as T
+  } catch {
+    return undefined
   }
 }
 
-export async function setAuthData(authFilePath: string, data: AuthData): Promise<void> {
-  try {
-    await fs.writeFile(authFilePath, JSON.stringify(data, null, 4), 'utf8')
-  } catch (error) {
-    return Promise.reject(new Error(`Error writing auth data: ${error}`))
-  }
+async function writeJson(path: string, data: unknown): Promise<void> {
+  await writeFile(path, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 })
 }
 
-export async function getOAuthData(oAuthFilePath: string): Promise<OAuthData> {
-  try {
-    const data = await fs.readFile(oAuthFilePath, 'utf8')
-    const oAuthData = JSON.parse(data)
-    return oAuthData
-  } catch (error) {
-    return Promise.reject(new Error(`Error reading OAuth data: ${error}`))
-  }
+export const readAylaTokens = (dir: string) => readJson<AylaTokens>(join(dir, TOKEN_FILES.ayla))
+export const readAuth0Tokens = (dir: string) => readJson<Auth0Tokens>(join(dir, TOKEN_FILES.auth0))
+export const readPkce = (dir: string) => readJson<PkceState>(join(dir, TOKEN_FILES.pkce))
+
+export async function writeAylaTokens(dir: string, tokens: AylaTokens): Promise<void> {
+  await mkdir(dir, { recursive: true })
+  await writeJson(join(dir, TOKEN_FILES.ayla), tokens)
 }
 
-async function setOAuthData(oAuthFilePath: string, data: OAuthData): Promise<void> {
-  try {
-    await fs.writeFile(oAuthFilePath, JSON.stringify(data, null, 4), 'utf8')
-  } catch (error) {
-    return Promise.reject(new Error(`Error writing OAuth data: ${error}`))
-  }
+export async function writeAuth0Tokens(dir: string, tokens: Auth0Tokens): Promise<void> {
+  await mkdir(dir, { recursive: true })
+  await writeJson(join(dir, TOKEN_FILES.auth0), tokens)
 }
 
-export async function getAuth0Data(auth0FilePath: string): Promise<Auth0Data> {
-  try {
-    const data = await fs.readFile(auth0FilePath, 'utf8')
-    return JSON.parse(data)
-  } catch (error) {
-    return Promise.reject(new Error(`Error reading Auth0 data: ${error}`))
-  }
+export async function writePkce(dir: string, pkce: PkceState): Promise<void> {
+  await mkdir(dir, { recursive: true })
+  await writeJson(join(dir, TOKEN_FILES.pkce), pkce)
 }
 
-export async function setAuth0Data(auth0FilePath: string, data: Auth0Data): Promise<void> {
-  try {
-    await fs.writeFile(auth0FilePath, JSON.stringify(data, null, 4), 'utf8')
-  } catch (error) {
-    return Promise.reject(new Error(`Error writing Auth0 data: ${error}`))
-  }
+export async function clearPkce(dir: string): Promise<void> {
+  await rm(join(dir, TOKEN_FILES.pkce), { force: true })
 }
 
-export async function removeFile(filePath: string): Promise<void> {
-  try {
-    await fs.unlink(filePath)
-  } catch (error) {
-    return Promise.reject(new Error(`Error removing file: ${error}`))
-  }
+/** Delete every stored token, forcing a fresh sign-in. */
+export async function clearAllTokens(dir: string): Promise<void> {
+  await Promise.all(Object.values(TOKEN_FILES).map(name => rm(join(dir, name), { force: true })))
 }
 
-export async function generateURL(oauth_file_path: string, europe = false): Promise<string> {
-  const state = generateRandomString(43)
-  const code_verify = generateRandomString(43)
-  const code_challenge = crypto.createHash('sha256').update(code_verify).digest('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
-
-  const oAuthData = {
-    state,
-    code_verify,
-    code_challenge,
-  }
-
-  try {
-    await setOAuthData(oauth_file_path, oAuthData)
-
-    const oauthConfig = europe ? global_vars.EU_OAUTH : global_vars.OAUTH
-    const url = `${oauthConfig.AUTH_URL
-    }?response_type=code`
-    + `&client_id=${encodeURIComponent(oauthConfig.CLIENT_ID)
-    }&state=${encodeURIComponent(oAuthData.state)
-    }&scope=${encodeURIComponent(oauthConfig.SCOPES)
-    }&redirect_uri=${encodeURIComponent(oauthConfig.REDIRECT_URI)
-    }&code_challenge=${encodeURIComponent(oAuthData.code_challenge)
-    }&code_challenge_method=S256`
-    + '&ui_locales=en'
-    + `&auth0Client=${oauthConfig.AUTH0_CLIENT}`
-
-    return url
-  } catch (error) {
-    return Promise.reject(new Error(`Error generating Shark login URL: ${error}`))
-  }
+/** Whether a token expires within `seconds` of `now` (or has no valid expiry). */
+export function expiresWithin(tokens: { expiration: string }, seconds: number, now = Date.now()): boolean {
+  const expiry = new Date(tokens.expiration).getTime()
+  return !Number.isFinite(expiry) || expiry - now < seconds * 1000
 }
 
-function generateRandomString(length: number): string {
-  const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-  let result = ''
-  for (let i = 0; i < length; i++) {
-    const randomIndex = Math.floor(Math.random() * characters.length)
-    result += characters.charAt(randomIndex)
-  }
-  return result
+export function expiryFromNow(expiresInSeconds: number | undefined, now = Date.now(), fallbackSeconds = 3600): string {
+  const seconds = typeof expiresInSeconds === 'number' && Number.isFinite(expiresInSeconds)
+    ? expiresInSeconds
+    : fallbackSeconds
+  return new Date(now + seconds * 1000).toISOString()
 }

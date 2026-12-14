@@ -1,25 +1,33 @@
-// Power Modes ENUM
-const PowerModes = {
-  ECO: 1,
-  NORMAL: 0,
-  MAX: 2,
-}
+// Derived from homebridge-sharkiq (https://github.com/homebridge-plugins/homebridge-sharkiq),
+// Copyright Bubba8291 and contributors, Apache-2.0. Modified for matterbridge-sharkiq.
 
-// Operating Modes ENUM
-const OperatingModes = {
+export const PowerModes = {
+  NORMAL: 0,
+  ECO: 1,
+  MAX: 2,
+} as const
+
+export const OperatingModes = {
   STOP: 0,
+  /**
+   * Never used: a paused Shark *reports* STOP, and writing PAUSE does nothing
+   * (upstream #88). Pause with STOP.
+   */
   PAUSE: 1,
   START: 2,
   RETURN: 3,
-}
+} as const
 
-// Common properties for Vacuum ENUM
-const Properties = {
-  AREAS_TO_CLEAN: 'AreasToClean_V2',
+/** Property names, without the Ayla `GET_`/`SET_` prefixes. */
+export const Properties = {
+  AREAS_TO_CLEAN_V2: 'AreasToClean_V2',
+  AREAS_TO_CLEAN_V3: 'AreasToClean_V3',
   BATTERY_CAPACITY: 'Battery_Capacity',
   CHARGING_STATUS: 'Charging_Status',
   CLEAN_COMPLETE: 'CleanComplete',
   CLEANING_STATISTICS: 'Cleaning_Statistics',
+  DEVICE_MODEL_NUMBER: 'Device_Model_Number',
+  DEVICE_SERIAL_NUMBER: 'Device_Serial_Num',
   DOCKED_STATUS: 'DockedStatus',
   ERROR_CODE: 'Error_Code',
   EVACUATING: 'Evacuating',
@@ -35,14 +43,11 @@ const Properties = {
   ROBOT_FIRMWARE_VERSION: 'Robot_Firmware_Version',
   ROBOT_ROOM_LIST: 'Robot_Room_List',
   RSSI: 'RSSI',
-  DEVICE_MODEL_NUMBER: 'Device_Model_Number',
-  DEVICE_SERIAL_NUMBER: 'Device_Serial_Num',
   WATER_TANK_EMPTY: 'Water_Tank_Empty',
   WATER_TANK_INSTALLED: 'WaterTankInstalled',
-}
+} as const
 
-// Error messages enum
-const ERROR_MESSAGES = {
+export const ERROR_MESSAGES: Record<number, string> = {
   1: 'Side wheel is stuck',
   2: 'Side brush is stuck',
   3: 'Suction motor failed',
@@ -60,4 +65,5 @@ const ERROR_MESSAGES = {
   18: 'Wheel encoder error',
 }
 
-export { ERROR_MESSAGES, OperatingModes, PowerModes, Properties }
+/** Raw property values for one vacuum, keyed by property name. */
+export type SharkProps = Readonly<Record<string, unknown>>

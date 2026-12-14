@@ -1,23 +1,13 @@
-import { RvcOperationalState } from '@matter/types/clusters/rvc-operational-state'
 import { describe, expect, it } from 'vitest'
 
-import { ERROR_MESSAGES, OperatingModes } from './properties.js'
-import {
-  MATTER_ERROR_STATE,
-  matterOperationalError,
-  PAUSED_OPERATING_MODE,
-  readFlag,
-  readVacuumFault,
-  readWaterTank,
-} from './sharkiq.js'
-
-/**
- * Water tank, error codes and the mop plate (#88). The vacuum reports all of
- * these and none of them reached HomeKit on either protocol.
- */
+import { flattenAylaProperties } from '../../src/shark/ayla.js'
+import { ERROR_MESSAGES } from '../../src/shark/properties.js'
+import { isVacuum, readBattery, readFault, readFlag, readModelAndSerial, readOperatingMode, readWaterTank } from '../../src/shark/readers.js'
+import { flattenSkegoxState, toSkegoxDevice, userIdFromIdToken } from '../../src/shark/skegox.js'
+import { fakeJwt } from '../helpers.js'
 
 describe('readFlag', () => {
-  it('accepts every shape this api reports a flag in', () => {
+  it('accepts every shape the APIs report a flag in', () => {
     for (const truthy of [true, 1, '1', 'true', 'True']) {
       expect(readFlag(truthy)).toBe(true)
     }
@@ -26,145 +16,124 @@ describe('readFlag', () => {
     }
   })
 
-  // "Not reported" and "reported as off" must stay distinguishable, so a vacuum
-  // that has no mop plate sensor does not get a sensor stuck at off.
-  it('returns undefined when the vacuum has not reported the property', () => {
-    expect(readFlag(undefined)).toBeUndefined()
-    expect(readFlag(null)).toBeUndefined()
-    expect(readFlag('')).toBeUndefined()
+  it('keeps "not reported" distinct from false', () => {
+    for (const missing of [undefined, null, '']) {
+      expect(readFlag(missing)).toBeUndefined()
+    }
   })
 })
 
-describe('readVacuumFault', () => {
-  it('reports no fault for code 0, or no code at all', () => {
-    expect(readVacuumFault(0)).toBeUndefined()
-    expect(readVacuumFault('0')).toBeUndefined()
-    expect(readVacuumFault(undefined)).toBeUndefined()
-    expect(readVacuumFault(null)).toBeUndefined()
+describe('readBattery', () => {
+  it('reads numbers and numeric strings, clamped', () => {
+    expect(readBattery({ Battery_Capacity: 57, Charging_Status: 1 })).toEqual({ percent: 57, charging: true })
+    expect(readBattery({ Battery_Capacity: '80' }).percent).toBe(80)
+    expect(readBattery({ Battery_Capacity: 140 }).percent).toBe(100)
   })
 
-  it('uses the vacuum\'s own wording for a code it knows', () => {
-    const fault = readVacuumFault(4)
-    expect(fault?.code).toBe(4)
-    expect(fault?.message).toBe(ERROR_MESSAGES[4])
-    expect(fault?.matterErrorStateId).toBe(MATTER_ERROR_STATE.brushJammed)
+  it('reports an unknown battery as undefined, not zero', () => {
+    expect(readBattery({}).percent).toBeUndefined()
+  })
+})
+
+describe('readFault', () => {
+  it('reports nothing for code 0 or no code', () => {
+    expect(readFault({ Error_Code: 0 })).toBeUndefined()
+    expect(readFault({})).toBeUndefined()
   })
 
-  // An unrecognised fault is still a fault. Swallowing it would leave the vacuum
-  // looking healthy while stuck under the sofa.
-  it('still reports an unknown code, with the number in the message', () => {
-    const fault = readVacuumFault(99, 12)
-    expect(fault?.code).toBe(99)
-    expect(fault?.extendedCode).toBe(12)
+  it('uses the vacuum\'s own wording', () => {
+    expect(readFault({ Error_Code: '4' })).toEqual({ code: 4, message: ERROR_MESSAGES[4] })
+  })
+
+  it('still reports an unknown code, with the numbers', () => {
+    const fault = readFault({ Error_Code: 99, Extended_Error_Code: 12 })
+    expect(fault).toMatchObject({ code: 99, extendedCode: 12 })
     expect(fault?.message).toContain('99')
-    expect(fault?.message).toContain('12')
-    expect(fault?.matterErrorStateId).toBe(MATTER_ERROR_STATE.unableToCompleteOperation)
-  })
-
-  it('omits an extended code of zero rather than reporting it', () => {
-    expect(readVacuumFault(4, 0)?.extendedCode).toBeUndefined()
-  })
-
-  it('maps every known error code to a matter error state', () => {
-    for (const code of Object.keys(ERROR_MESSAGES).map(Number)) {
-      const fault = readVacuumFault(code)
-      expect(fault?.matterErrorStateId).toBeDefined()
-    }
   })
 })
 
 describe('readWaterTank', () => {
-  // The vacuum runs perfectly well with no tank when it is not mopping, so a
-  // missing tank must never count as needing a refill.
-  it('only needs a refill when a tank is installed and empty', () => {
-    expect(readWaterTank(true, true).needsRefill).toBe(true)
-    expect(readWaterTank(true, false).needsRefill).toBe(false)
-    expect(readWaterTank(false, true).needsRefill).toBe(false)
-    expect(readWaterTank(undefined, undefined).needsRefill).toBe(false)
-  })
-
-  it('keeps both flags undefined when the vacuum does not report them', () => {
-    const tank = readWaterTank(undefined, undefined)
-    expect(tank.installed).toBeUndefined()
-    expect(tank.empty).toBeUndefined()
+  it('only needs a refill when installed and empty', () => {
+    expect(readWaterTank({ WaterTankInstalled: 1, Water_Tank_Empty: 1 }).needsRefill).toBe(true)
+    expect(readWaterTank({ WaterTankInstalled: 0, Water_Tank_Empty: 1 }).needsRefill).toBe(false)
+    expect(readWaterTank({}).needsRefill).toBe(false)
   })
 })
 
-describe('matterOperationalError', () => {
-  const noTank = readWaterTank(undefined, undefined)
-  const emptyTank = readWaterTank(true, true)
-
-  it('uses the real matter error state numbers, not hand-written ones', () => {
-    expect(MATTER_ERROR_STATE.noError).toBe(RvcOperationalState.ErrorState.NoError)
-    expect(MATTER_ERROR_STATE.unableToStartOrResume).toBe(RvcOperationalState.ErrorState.UnableToStartOrResume)
-    expect(MATTER_ERROR_STATE.unableToCompleteOperation).toBe(RvcOperationalState.ErrorState.UnableToCompleteOperation)
-    expect(MATTER_ERROR_STATE.stuck).toBe(RvcOperationalState.ErrorState.Stuck)
-    expect(MATTER_ERROR_STATE.dustBinMissing).toBe(RvcOperationalState.ErrorState.DustBinMissing)
-    expect(MATTER_ERROR_STATE.waterTankEmpty).toBe(RvcOperationalState.ErrorState.WaterTankEmpty)
-    expect(MATTER_ERROR_STATE.lowBattery).toBe(RvcOperationalState.ErrorState.LowBattery)
-    expect(MATTER_ERROR_STATE.wheelsJammed).toBe(RvcOperationalState.ErrorState.WheelsJammed)
-    expect(MATTER_ERROR_STATE.brushJammed).toBe(RvcOperationalState.ErrorState.BrushJammed)
-    expect(MATTER_ERROR_STATE.navigationSensorObscured).toBe(RvcOperationalState.ErrorState.NavigationSensorObscured)
+describe('misc readers', () => {
+  it('reads known operating modes only', () => {
+    expect(readOperatingMode({ Operating_Mode: '3' })).toBe(3)
+    expect(readOperatingMode({ Operating_Mode: 9 })).toBeUndefined()
   })
 
-  it('reports no error when nothing is wrong', () => {
-    expect(matterOperationalError(undefined, noTank, false).errorStateId).toBe(MATTER_ERROR_STATE.noError)
-    expect(matterOperationalError(undefined, noTank, true).errorStateId).toBe(MATTER_ERROR_STATE.noError)
+  it('identifies vacuums by Operating_Mode', () => {
+    expect(isVacuum({ Operating_Mode: 0 })).toBe(true)
+    expect(isVacuum({ Grill_Temp: 200 })).toBe(false)
   })
 
-  it('carries the vacuum\'s own wording as the details', () => {
-    const error = matterOperationalError(readVacuumFault(9), noTank, true)
-    expect(error.errorStateId).toBe(MATTER_ERROR_STATE.dustBinMissing)
-    expect(error.errorStateDetails).toBe(ERROR_MESSAGES[9])
-  })
-
-  /**
-   * ⚠️ The spec only permits `errorStateLabel` on manufacturer-specific IDs
-   * (0x80-0xBF). Setting it on the standard IDs used here is a conformance
-   * error that rolls back the whole registration — the same trap that took the
-   * accessory offline in #83.
-   */
-  it('never sets errorStateLabel, which is only legal on manufacturer ids', () => {
-    for (const fault of [
-      undefined,
-      readVacuumFault(4),
-      readVacuumFault(99),
-    ]) {
-      const error = matterOperationalError(fault, emptyTank, true)
-      expect(error).not.toHaveProperty('errorStateLabel')
-      expect(error.errorStateId).toBeLessThan(0x80)
-    }
-  })
-
-  /**
-   * ⚠️ Setting operationalError forces the device into the Error state in
-   * matter.js. An empty tank on a docked vacuum would therefore show every
-   * mop-less user a permanent error, so it only counts while running.
-   */
-  it('only reports an empty water tank while the vacuum is running', () => {
-    expect(matterOperationalError(undefined, emptyTank, false).errorStateId).toBe(MATTER_ERROR_STATE.noError)
-    expect(matterOperationalError(undefined, emptyTank, true).errorStateId).toBe(MATTER_ERROR_STATE.waterTankEmpty)
-  })
-
-  it('prefers a real fault over an empty water tank', () => {
-    const error = matterOperationalError(readVacuumFault(4), emptyTank, true)
-    expect(error.errorStateId).toBe(MATTER_ERROR_STATE.brushJammed)
+  it('splits model and serial', () => {
+    expect(readModelAndSerial({ Device_Serial_Num: 'RV2800AF  ABC123' })).toEqual({ model: 'RV2800AF', serial: 'ABC123' })
+    expect(readModelAndSerial({})).toEqual({})
   })
 })
 
-/**
- * Pause (#88). Home showed "Paused" while the vacuum carried on cleaning,
- * because the Matter handler wrote a mode this vacuum does not use.
- */
-describe('pAUSED_OPERATING_MODE', () => {
-  it('is STOP, which is what a paused vacuum actually reports', () => {
-    expect(PAUSED_OPERATING_MODE).toBe(OperatingModes.STOP)
+describe('flattenAylaProperties', () => {
+  it('strips prefixes and prefers reported (GET_) over commanded (SET_) values', () => {
+    expect(flattenAylaProperties([
+      {
+        property: { name: 'GET_Operating_Mode', value: 0 },
+      },
+      {
+        property: { name: 'SET_Operating_Mode', value: 2 },
+      },
+      {
+        property: { name: 'SET_Find_Device', value: 0 },
+      },
+      {
+        property: { name: 'GET_Battery_Capacity', value: 90 },
+      },
+    ])).toEqual({ Operating_Mode: 0, Find_Device: 0, Battery_Capacity: 90 })
+  })
+})
+
+describe('skegox helpers', () => {
+  it('takes the user id from the JWT subject, minus the provider', () => {
+    expect(userIdFromIdToken(fakeJwt('auth0|user123'))).toBe('user123')
+    expect(userIdFromIdToken(fakeJwt('plain'))).toBe('plain')
   })
 
-  // ⚠️ The trap: `OperatingModes.PAUSE` reads like the right constant and is
-  // not. Writing it does nothing, and testing for it never matches, so pause
-  // and resume both silently failed over Matter while HAP worked fine.
-  it('is NOT OperatingModes.PAUSE, despite the name', () => {
-    expect(PAUSED_OPERATING_MODE).not.toBe(OperatingModes.PAUSE)
+  it('links a device to its Ayla DSN through the battery serial', () => {
+    expect(toSkegoxDevice({
+      registry: { Battery_Serial_Num: 'ab12-dev9', Model_Number: 'RV2800' },
+      connectivityStatus: { connected: true },
+    }, 'dev9', 'hh1')).toEqual({
+      dsn: 'AB12',
+      deviceId: 'dev9',
+      householdId: 'hh1',
+      name: 'RV2800',
+      model: 'RV2800',
+      connected: true,
+    })
+    expect(toSkegoxDevice({ registry: {} }, 'dev9', 'hh1')).toBeUndefined()
+  })
+
+  it('names an unnamed device rather than leaving it blank (upstream #91)', () => {
+    expect(toSkegoxDevice({
+      registry: { Battery_Serial_Num: 'X-abcd1234' },
+    }, 'abcd1234', 'h')?.name).toBe('Shark 1234')
+  })
+
+  it('merges telemetry with reported shadow values, unwrapping { value }', () => {
+    expect(flattenSkegoxState({
+      telemetry: { Battery_Capacity: 50 },
+      shadow: {
+        properties: {
+          reported: {
+            Operating_Mode: { value: 2 },
+            DockedStatus: 0,
+          },
+        },
+      },
+    })).toEqual({ Battery_Capacity: 50, Operating_Mode: 2, DockedStatus: 0 })
   })
 })
