@@ -1,0 +1,13 @@
+{
+  "name": "matterbridge-sharkiq",
+  "type": "DynamicPlatform",
+  "version": "0.1.0",
+  "vacuums": [],
+  "europe": false,
+  "invertDockedStatus": false,
+  "dockedUpdateInterval": 30000,
+  "externalAccessory": true,
+  "matrixClean": false,
+  "debug": false,
+  "unregisterOnShutdown": false
+}

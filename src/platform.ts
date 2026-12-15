@@ -1,118 +1,134 @@
-import type { API, Characteristic, DynamicPlatformPlugin, Logger, PlatformAccessory, PlatformConfig, Service } from 'homebridge'
+import type { PlatformConfig, PlatformMatterbridge, PlatformSchema } from 'matterbridge'
+import type { AnsiLogger } from 'matterbridge/logger'
 
 import type { AylaApi } from './sharkiq-js/ayla_api.js'
+import type { SharkIqVacuum } from './sharkiq-js/sharkiq.js'
+import type { SkegoxApi } from './sharkiq-js/skegox_api.js'
 
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 
-import { TIMEOUTS } from './constants.js'
-import { Login } from './login.js'
-import { SharkIQAccessory } from './platformAccessory.js'
-import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
-import { get_ayla_api } from './sharkiq-js/ayla_api.js'
+import { MatterbridgeDynamicPlatform } from 'matterbridge'
+
+import { generateURL, getAuthData, removeFile } from './config.js'
+import { withLoginUrl, withoutLoginUrl } from './configSchema.js'
+import { exchangeOAuthCodeForAuthTokens, parseCallback } from './login.js'
+import { get_ayla_api, get_devices, sign_in } from './sharkiq-js/ayla_api.js'
 import { global_vars } from './sharkiq-js/const.js'
 import { Properties } from './sharkiq-js/properties.js'
-import { ROOM_CLEAN_PRESETS, SharkIqVacuum } from './sharkiq-js/sharkiq.js'
-import { SkegoxApi } from './sharkiq-js/skegox_api.js'
-import { safeTimerMs } from './utils.js'
+import { _update_metadata, create_shark_vacuum, get_property_value, ROOM_CLEAN_PRESETS, update } from './sharkiq-js/sharkiq.js'
+import { create_skegox_api, init, listDevices } from './sharkiq-js/skegox_api.js'
+
+export interface SharkIQPlatformConfig extends PlatformConfig {
+  europe?: boolean
+  /** DSNs to expose; empty exposes every vacuum on the account. */
+  vacuums?: string[]
+  invertDockedStatus?: boolean
+  /** Milliseconds between polls. */
+  dockedUpdateInterval?: number
+  /** Expose each vacuum as its own Matter node instead of bridging it. */
+  externalAccessory?: boolean
+  matrixClean?: boolean
+}
+
+// Tokens are kept in a directory of their own inside Matterbridge's plugin directory.
+const PLUGIN_DIR = 'matterbridge-sharkiq'
 
 // SharkIQPlatform Main Class
-export class SharkIQPlatform implements DynamicPlatformPlugin {
-  public readonly Service: typeof Service
-  public readonly Characteristic: typeof Characteristic
+export abstract class SharkIQPlatform extends MatterbridgeDynamicPlatform {
+  declare config: SharkIQPlatformConfig
+  protected readonly storagePath: string
 
-  // this is used to track restored cached accessories
-  public readonly accessories: PlatformAccessory[] = []
   // Device vacuums object array
   public vacuumDevices: SharkIqVacuum[] = []
 
   constructor(
-    public readonly log: Logger,
-    public readonly config: PlatformConfig,
-    public readonly api: API,
+    matterbridge: PlatformMatterbridge,
+    log: AnsiLogger,
+    config: PlatformConfig,
   ) {
-    this.Service = this.api.hap.Service
-    this.Characteristic = this.api.hap.Characteristic
+    super(matterbridge, log, config)
+    if (!this.verifyMatterbridgeVersion('3.11.0')) {
+      throw new Error(`matterbridge-sharkiq requires matterbridge 3.11.0 or later (found ${this.matterbridge.matterbridgeVersion}).`)
+    }
+    this.storagePath = join(this.matterbridge.matterbridgePluginDirectory, PLUGIN_DIR)
     this.log.debug('Finished initializing platform:', this.config.name)
+  }
 
-    // Start plugin and attempt to login
-    // Stop polling on the way out, so the timers do not keep calling the cloud -
-    // or hold the process open - after Homebridge has said stop
-    this.api.on('shutdown', () => {
-      this.shutdownPolling()
-    })
+  // Stop polling on the way out, so the timers do not keep calling the cloud -
+  // or hold the process open - after Matterbridge has said stop
+  override async onShutdown(reason?: string): Promise<void> {
+    await super.onShutdown(reason)
+    this.shutdownPolling()
+    if (this.config.unregisterOnShutdown) {
+      await this.unregisterAllDevices()
+    }
+  }
 
-    this.api.on('didFinishLaunching', () => {
-      const configuredDsns = Array.isArray(config.vacuums)
-        ? (config.vacuums as unknown[]).filter((dsn): dsn is string => typeof dsn === 'string' && dsn.trim() !== '')
-        : []
-      // With no DSNs configured, add every vacuum on the account. This is the
-      // documented single-vacuum workaround for the DSN-matching problem, and it
-      // needs no config at all (#64, #68).
-      const addAll = configuredDsns.length === 0
+  // Start plugin and attempt to login
+  override async onStart(reason?: string): Promise<void> {
+    const log = this.log
+    const config = this.config
+    log.info(`Starting (${reason ?? 'no reason given'}); tokens are stored in ${this.storagePath}.`)
+    await this.ready
+    await this.clearSelect()
 
-      this.login().then((devices) => {
-        const discovered = devices.map(device => String(device._dsn))
-        log.info(`Found ${devices.length} vacuum(s) on your account: ${discovered.join(', ') || 'none'}`)
+    const configuredDsns = Array.isArray(config.vacuums)
+      ? (config.vacuums as unknown[]).filter((dsn): dsn is string => typeof dsn === 'string' && dsn.trim() !== '')
+      : []
+    // With no DSNs configured, add every vacuum on the account. This is the
+    // documented single-vacuum workaround for the DSN-matching problem, and it
+    // needs no config at all (#64, #68).
+    const addAll = configuredDsns.length === 0
 
-        if (addAll) {
-          log.info('No vacuum DSNs configured, adding all vacuums found on your account.')
-          this.vacuumDevices.push(...devices)
-        } else {
-          // Normalise the configured DSNs so a copy/paste from the Shark app with a
-          // different case or a stray space still matches what the account returns.
-          // DSNs are unique regardless of case, so this is safe (#64, #70).
-          const wanted = new Set(configuredDsns.map(dsn => dsn.trim().toUpperCase()))
-          for (let i = 0; i < devices.length; i++) {
-            if (wanted.has(String(devices[i]._dsn).trim().toUpperCase())) {
-              this.vacuumDevices.push(devices[i])
-            }
-          }
-          if (this.vacuumDevices.length === 0) {
-            log.warn(`None of the DSNs provided matched the vacuum(s) on your account. Configured: [${configuredDsns.join(', ')}], discovered: [${discovered.join(', ')}]. Leave the DSN list empty to add every vacuum on your account.`)
+    await this.login().then(async (devices) => {
+      const discovered = devices.map(device => String(device._dsn))
+      log.info(`Found ${devices.length} vacuum(s) on your account: ${discovered.join(', ') || 'none'}`)
+
+      if (addAll) {
+        log.info('No vacuum DSNs configured, adding all vacuums found on your account.')
+        this.vacuumDevices.push(...devices)
+      } else {
+        // Normalise the configured DSNs so a copy/paste from the Shark app with a
+        // different case or a stray space still matches what the account returns.
+        // DSNs are unique regardless of case, so this is safe (#64, #70).
+        const wanted = new Set(configuredDsns.map(dsn => dsn.trim().toUpperCase()))
+        for (let i = 0; i < devices.length; i++) {
+          if (wanted.has(String(devices[i]._dsn).trim().toUpperCase())) {
+            this.vacuumDevices.push(devices[i])
           }
         }
-        // An empty list is not proof the account has no vacuums. Every fetch
-        // failure inside the Ayla client is swallowed and returned as an empty
-        // array, so the internet being down at startup used to look exactly like
-        // "the owner deleted their vacuum" - and discoverDevices() then removed
-        // every cached accessory, taking its room, scenes and automations with it.
-        if (devices.length === 0) {
-          log.warn('No vacuums came back from the SharkNinja account this time, so the existing accessories have been left alone.')
-          return
+        if (this.vacuumDevices.length === 0) {
+          log.warn(`None of the DSNs provided matched the vacuum(s) on your account. Configured: [${configuredDsns.join(', ')}], discovered: [${discovered.join(', ')}]. Leave the DSN list empty to add every vacuum on your account.`)
         }
+      }
+      // An empty list is not proof the account has no vacuums. Every fetch
+      // failure inside the Ayla client is swallowed and returned as an empty
+      // array, so the internet being down at startup must not be mistaken
+      // for "the owner deleted their vacuum".
+      if (devices.length === 0) {
+        log.warn('No vacuums came back from the SharkNinja account this time, so the existing devices have been left alone.')
+        return
+      }
 
-        this.discoverDevices()
-      }).catch((error) => {
-        log.error('Error with login.')
-        log.error(error)
-      })
+      await this.discoverDevices()
+    }).catch((error) => {
+      log.error('Error with login.')
+      log.error(error)
     })
   }
 
   // Attempt to login and fetch devices.
   login = async (): Promise<SharkIqVacuum[]> => {
     const europe = this.config.europe || false
-    const storagePath = this.api.user.storagePath()
+    const storagePath = this.storagePath
     const auth_file = join(storagePath, global_vars.FILE)
-    const oauth_file = join(storagePath, global_vars.OAUTH.FILE)
-    const oAuthCode = this.config.oAuthCode || ''
-    // There used to be an email/password path announced here. Nothing ever
-    // authenticated with those values - Login.checkLogin only implements OAuth -
-    // and neither key was in the settings schema, so anyone who hand-edited them
-    // in was told the plugin was using them and then handed a login failure.
-    if (this.config.email || this.config.password) {
-      this.log.warn('Email and password are not used by this plugin. Sign in with the OAuth flow in the Homebridge UI instead.')
-    }
-    if (oAuthCode && typeof oAuthCode === 'string' && oAuthCode.trim() !== '') {
-      this.log.info('Valid OAuth code present, using OAuth login method.')
-    }
 
-    const login = new Login(this.log, auth_file, oauth_file, oAuthCode, europe)
     try {
-      await login.checkLogin()
+      await getAuthData(auth_file).catch(() => Promise.reject(new Error('Not signed in to SharkNinja. In the plugin settings, use "Generate login URL", sign in, then paste the callback URL into "Sign in" and restart.')))
       const ayla_api = get_ayla_api(auth_file, this.log, europe)
-      await ayla_api.sign_in()
-      let devices = await ayla_api.get_devices()
+      await sign_in(ayla_api)
+      let devices = await get_devices(ayla_api)
       const skegox = await this.enableSkegox(devices, storagePath, europe)
       // Newer vacuums are dropping off the Ayla account altogether: the
       // SharkClean app still shows them because it uses the newer API, while
@@ -136,13 +152,13 @@ export class SharkIQPlatform implements DynamicPlatformPlugin {
   // Connect to the newer SharkNinja device API and link each vacuum to it.
   // Newer vacuums only act on commands sent through this API, so commands are
   // routed there first when the vacuum is known to it (#68). Needs the Auth0
-  // token set that the OAuth Assistant stores at sign-in - without it the
-  // plugin keeps working through the Ayla API alone.
+  // token set that is stored at sign-in - without it the plugin keeps
+  // working through the Ayla API alone.
   enableSkegox = async (devices: SharkIqVacuum[], storagePath: string, europe: boolean): Promise<SkegoxApi | null> => {
     const auth0_file = join(storagePath, global_vars.AUTH0_FILE)
     try {
-      const skegox = new SkegoxApi(this.log, auth0_file, europe)
-      const mapped = await skegox.init()
+      const skegox = create_skegox_api(this.log, auth0_file, europe)
+      const mapped = await init(skegox)
       if (mapped > 0) {
         devices.forEach((device) => {
           device.skegox = skegox
@@ -153,7 +169,7 @@ export class SharkIQPlatform implements DynamicPlatformPlugin {
       this.log.info('No vacuums found on the new SharkNinja API - commands will use the Ayla API.')
       return null
     } catch (error) {
-      this.log.info(`Could not connect to the new SharkNinja API - commands will use the Ayla API. If a vacuum ignores start/stop commands, sign in again through the OAuth Assistant in the plugin settings to enable the new API. (${error})`)
+      this.log.info(`Could not connect to the new SharkNinja API - commands will use the Ayla API. If a vacuum ignores start/stop commands, sign in again from the plugin settings to enable the new API. (${error})`)
       return null
     }
   }
@@ -163,8 +179,8 @@ export class SharkIQPlatform implements DynamicPlatformPlugin {
   // newer API, which is where their state lives (#91).
   adoptNewApiVacuums = async (ayla_api: AylaApi, skegox: SkegoxApi, europe: boolean): Promise<SharkIqVacuum[]> => {
     const adopted: SharkIqVacuum[] = []
-    for (const entry of skegox.listDevices()) {
-      const vacuum = new SharkIqVacuum(ayla_api, {
+    for (const entry of listDevices(skegox)) {
+      const vacuum = create_shark_vacuum(ayla_api, {
         dsn: entry.dsn,
         // Ayla's device key and OEM model are unknown here, and nothing this
         // vacuum does needs them - every request goes to the newer API
@@ -174,11 +190,11 @@ export class SharkIQPlatform implements DynamicPlatformPlugin {
       }, this.log, europe)
       vacuum.skegox = skegox
       vacuum.newApiOnly = true
-      await vacuum.update([])
-      vacuum._update_metadata()
+      await update(vacuum, [])
+      _update_metadata(vacuum)
       // A SharkNinja account holds every appliance the brand makes, so the
       // same test the Ayla path uses decides what is a vacuum (#85)
-      if (vacuum.get_property_value(Properties.OPERATING_MODE) === undefined) {
+      if (get_property_value(vacuum, Properties.OPERATING_MODE) === undefined) {
         this.log.info(`Ignoring "${entry.name}" (${entry.dsn}) - it is on the new SharkNinja API but is not a vacuum.`)
         continue
       }
@@ -193,105 +209,64 @@ export class SharkIQPlatform implements DynamicPlatformPlugin {
     return adopted
   }
 
-  // Restore accessory cache.
-  configureAccessory(accessory: PlatformAccessory): void {
-    this.log.info('Loading accessory from cache:', accessory.displayName)
+  // Stop every timer this platform started. Implemented by the Matter
+  // platform, which owns the poll timers.
+  protected abstract shutdownPolling(): void
 
-    this.accessories.push(accessory)
-  }
+  // Add vacuums to Matterbridge. Implemented by the Matter platform.
+  protected abstract discoverDevices(): Promise<void>
 
-  // Stop every timer this platform started. Overridden by the Matter platform,
-  // which owns its own poll timers.
-  protected shutdownPolling(): void {
-    this.accessories.forEach(accessory => (accessory as any).control?.shutdown?.())
-  }
-
-  // Add vacuums to Homebridge.
-  discoverDevices(): void {
-    const externalAccessory = this.config.externalAccessory || false
-    const newAccessories: PlatformAccessory[] = []
-    const activeAccessories: PlatformAccessory[] = []
-    const cachedActiveAccessories: PlatformAccessory[] = []
-    // A copy, not a reference. This used to alias `this.accessories`, and the
-    // sweep at the end splices that same array while walking it - so with three
-    // stale accessories only the middle one was actually unregistered, and the
-    // other two stayed in HomeKit as ghost tiles that could never be cleaned up.
-    const unusedDeviceAccessories = [...this.accessories]
-
-    const invertDockedStatus = this.config.invertDockedStatus || false
-    // Clamped: this value is used as a timer delay in milliseconds, and past
-    // 2147483647 a Node timer does not throw - it quietly becomes 1 ms, which
-    // would poll the vacuum a thousand times a second.
-    const dockedUpdateInterval = safeTimerMs(this.config.dockedUpdateInterval || TIMEOUTS.DEFAULT_DOCKED_UPDATE_INTERVAL)
-    // Off by default: each adds a tile to Home, so an existing setup must look
-    // exactly as it did until someone asks for them (#88).
-    const showErrorSensor = this.config.errorSensor || false
-    const showWaterTankSensor = this.config.waterTankSensor || false
-    const showMopPlateSensor = this.config.mopPlateSensor || false
-    this.vacuumDevices.forEach((vacuumDevice) => {
-      const uuid = this.api.hap.uuid.generate(vacuumDevice._dsn.toString())
-      let accessory = unusedDeviceAccessories.find(accessory => accessory.UUID === uuid)
-
-      if (accessory) {
-        unusedDeviceAccessories.splice(unusedDeviceAccessories.indexOf(accessory), 1)
-        cachedActiveAccessories.push(accessory)
-        // Keep the name Homebridge shows in step with the account. HomeKit owns
-        // the name it was first given and this cannot change that - but a
-        // vacuum that came through as "unnamed" should not stay that way in the
-        // logs and the UI. updateDisplayName also writes the HAP accessory's
-        // copy, which a plain assignment misses; it arrived in homebridge 1.10.
-        const currentName = vacuumDevice._name?.toString()
-        if (currentName && currentName !== accessory.displayName && typeof (accessory as any).updateDisplayName === 'function') {
-          (accessory as any).updateDisplayName(currentName)
-        }
-      } else {
-        accessory = new this.api.platformAccessory(vacuumDevice._name.toString(), uuid)
-        newAccessories.push(accessory)
-      }
-
-      let accessoryInformationService = accessory.getService(this.Service.AccessoryInformation)
-      if (!accessoryInformationService) {
-        accessoryInformationService = accessory.addService(this.Service.AccessoryInformation)
-      }
-      accessoryInformationService
-        .setCharacteristic(this.Characteristic.Manufacturer, 'Shark')
-        .setCharacteristic(this.Characteristic.Model, vacuumDevice._vac_model_number || 'Unknown')
-        .setCharacteristic(this.Characteristic.SerialNumber, vacuumDevice._dsn)
-
-      activeAccessories.push(accessory);
-      (accessory as any).control = new SharkIQAccessory(this, accessory, vacuumDevice, this.api.hap.uuid, this.log, invertDockedStatus, dockedUpdateInterval, showErrorSensor, showWaterTankSensor, showMopPlateSensor)
-    })
-
-    if (externalAccessory) {
-      if (cachedActiveAccessories.length > 0) {
-        this.log.info(`Unregistering ${cachedActiveAccessories.length} bridged accessory(ies) before external publishing.`)
-        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, cachedActiveAccessories)
-        cachedActiveAccessories.forEach((cachedAccessory) => {
-          const index = this.accessories.indexOf(cachedAccessory)
-          if (index >= 0) {
-            this.accessories.splice(index, 1)
-          }
-        })
-      }
-
-      // Publish all active accessories (new and cached) as external standalone devices.
-      // Each will have its own pairing code and appear independently in HomeKit.
-      this.log.info(`Publishing ${activeAccessories.length} vacuum(s) as external accessory(ies).`)
-      this.api.publishExternalAccessories(PLUGIN_NAME, activeAccessories)
-    } else {
-      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, newAccessories)
+  private async updateSchema(edit: (schema: PlatformSchema) => PlatformSchema): Promise<void> {
+    const schema = await this.getSchema()
+    if (schema) {
+      this.setSchema(edit(schema))
     }
+  }
 
-    if (unusedDeviceAccessories.length > 0) {
-      unusedDeviceAccessories.forEach((unusedDeviceAccessory) => {
-        this.log.info(`Removing unused accessory with name ${unusedDeviceAccessory.displayName}`)
-        const index = this.accessories.indexOf(unusedDeviceAccessory)
-        if (index >= 0) {
-          this.accessories.splice(index, 1)
+  // Sign-in buttons in the plugin settings. Matterbridge has no custom UI
+  // like Homebridge's OAuth Assistant, so the same flow runs from here.
+  override async onAction(action: string, value?: string): Promise<void> {
+    const europe = this.config.europe || false
+    const auth_file = join(this.storagePath, global_vars.FILE)
+    const oauth_file = join(this.storagePath, global_vars.OAUTH.FILE)
+    try {
+      switch (action) {
+        case 'generateLoginUrl': {
+          await mkdir(this.storagePath, { recursive: true })
+          const url = await generateURL(oauth_file, europe)
+          await this.updateSchema(schema => withLoginUrl(schema, url))
+          // The UI's log view truncates long URLs; this full copy is for stdout / docker logs.
+          this.log.notice(`Login URL generated. Reload the Matterbridge page and reopen the plugin settings to copy it from "Login URL". Full URL:\n${url}`)
+          this.wssSendSnackbarMessage('Login URL generated: reload this page and reopen the plugin settings to copy it', 10, 'info')
+          return
         }
-      })
-
-      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, unusedDeviceAccessories)
+        case 'signIn': {
+          const { code, state } = parseCallback(value ?? '')
+          await exchangeOAuthCodeForAuthTokens(auth_file, oauth_file, code, europe, undefined, undefined, this.log, state)
+            .catch(error => Promise.reject(String(error).includes('Error reading OAuth data')
+              ? new Error('Generate a login URL first.')
+              : error))
+          await this.updateSchema(withoutLoginUrl)
+          this.log.notice('Signed in to SharkNinja. Restart Matterbridge to add your vacuums.')
+          this.wssSendSnackbarMessage('Signed in to SharkNinja - restart to add vacuums', 10, 'success')
+          this.wssSendRestartRequired()
+          return
+        }
+        case 'signOut':
+          await Promise.all([global_vars.FILE, global_vars.AUTH0_FILE, global_vars.OAUTH.FILE].map(name => removeFile(join(this.storagePath, name)).catch(() => undefined)))
+          await this.updateSchema(withoutLoginUrl)
+          this.log.notice('Signed out of SharkNinja; stored tokens deleted.')
+          this.wssSendRestartRequired()
+          return
+        default:
+          this.log.debug(`Unknown action ${action}`)
+      }
+    } catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : String(error)
+      this.log.error(`${action} failed: ${message}`)
+      this.wssSendSnackbarMessage(message, 15, 'error')
     }
   }
 }

@@ -1,0 +1,79 @@
+// Builds the real RoboticVacuumCleaner endpoint on a matter.js server node in
+// strict mode, so conformance errors (bad tags, labels on standard ids,
+// missing attributes) that would roll back registration in production fail
+// here instead.
+
+import type { RoboticVacuumCleaner } from 'matterbridge/devices'
+
+import { PowerSource, RvcCleanMode, RvcOperationalState, RvcRunMode, ServiceArea } from 'matterbridge/matter/clusters'
+import { addBridgedDevice, createServerNode, createTestEnvironment, destroyTestEnvironment, flushServerNode, setupTest } from 'matterbridge/test-utils/vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+
+import { create_shark_vacuum, matterPowerSourceState, readVacuumBattery } from '../src/sharkiq-js/sharkiq.js'
+import { createMatterAccessory } from '../src/SharkIQMatterPlatform.js'
+
+function vacuumWith(property_values: Record<string, unknown>) {
+  const vacuum = create_shark_vacuum({} as any, {
+    dsn: 'AC000W000000001',
+    key: '',
+    oem_model: 'RV2800',
+    product_name: 'Upstairs Shark',
+  }, {
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  })
+  vacuum._vac_model_number = 'RV2800'
+  vacuum.property_values = property_values
+  return vacuum
+}
+
+let device: RoboticVacuumCleaner
+
+beforeAll(async () => {
+  await setupTest('SharkIQMatterPlatform', false)
+  await createTestEnvironment('strict')
+  const [, aggregator] = await createServerNode(8571)
+  device = createMatterAccessory(vacuumWith({
+    Robot_Room_List: 'map1:Kitchen:Living Room:Downstairs Toilet',
+    Power_Mode: 2,
+  }), false)
+  expect(await addBridgedDevice(aggregator, device)).toBe(true)
+})
+
+afterAll(async () => {
+  await flushServerNode()
+  await destroyTestEnvironment()
+})
+
+describe('createMatterAccessory', () => {
+  it('declares the vacuum as upstream did', () => {
+    expect(device.getAttribute(RvcRunMode.Cluster, 'currentMode')).toBe(0)
+    expect(device.getAttribute(RvcCleanMode.Cluster, 'currentMode')).toBe(2)
+    expect(device.getAttribute(RvcOperationalState.Cluster, 'operationalState')).toBe(RvcOperationalState.OperationalState.Docked)
+    expect(device.getAttribute(ServiceArea.Cluster, 'supportedAreas')?.map((area: ServiceArea.Area) => area.areaInfo?.locationInfo?.locationName))
+      .toEqual(['Kitchen', 'Living Room', 'Downstairs Toilet'])
+  })
+
+  it('builds a vacuum with no room list', async () => {
+    const [, aggregator] = await createServerNode(8572)
+    const bare = createMatterAccessory(vacuumWith({}), false)
+    expect(await addBridgedDevice(aggregator, bare)).toBe(true)
+    expect(bare.getAttribute(ServiceArea.Cluster, 'supportedAreas')).toEqual([])
+  })
+
+  it('accepts the attribute writes the poller makes', async () => {
+    const power = matterPowerSourceState(readVacuumBattery(64, 1))
+    for (const [attribute, value] of Object.entries(power)) {
+      if (device.hasAttributeServer('powerSource', attribute) && device.getAttribute('powerSource', attribute) !== value) {
+        expect(await device.setAttribute('powerSource', attribute, value as any), attribute).toBe(true)
+      }
+    }
+    expect(device.getAttribute(PowerSource.Cluster, 'batPercentRemaining')).toBe(128)
+    expect(await device.setAttribute('rvcRunMode', 'currentMode', 1)).toBe(true)
+    expect(await device.setAttribute('rvcOperationalState', 'operationalState', RvcOperationalState.OperationalState.Running)).toBe(true)
+    expect(await device.setAttribute('rvcOperationalState', 'operationalError', { errorStateId: RvcOperationalState.ErrorState.BrushJammed })).toBe(true)
+    expect(device.getAttribute(RvcOperationalState.Cluster, 'operationalState')).toBe(RvcOperationalState.OperationalState.Error)
+  })
+})
