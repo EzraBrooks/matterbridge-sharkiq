@@ -1,4 +1,7 @@
-import type { Auth0Data, AuthData, OAuthData } from './type'
+// Modified for matterbridge-sharkiq: token files are written owner-only and
+// the PKCE state and verifier come from a cryptographic RNG.
+
+import type { Auth0Data, AuthData, OAuthData } from './type.js'
 
 import crypto from 'node:crypto'
 import { promises as fs } from 'node:fs'
@@ -17,7 +20,7 @@ export async function getAuthData(authFilePath: string): Promise<AuthData> {
 
 export async function setAuthData(authFilePath: string, data: AuthData): Promise<void> {
   try {
-    await fs.writeFile(authFilePath, JSON.stringify(data, null, 4), 'utf8')
+    await fs.writeFile(authFilePath, JSON.stringify(data, null, 4), { encoding: 'utf8', mode: 0o600 })
   } catch (error) {
     return Promise.reject(new Error(`Error writing auth data: ${error}`))
   }
@@ -35,7 +38,7 @@ export async function getOAuthData(oAuthFilePath: string): Promise<OAuthData> {
 
 async function setOAuthData(oAuthFilePath: string, data: OAuthData): Promise<void> {
   try {
-    await fs.writeFile(oAuthFilePath, JSON.stringify(data, null, 4), 'utf8')
+    await fs.writeFile(oAuthFilePath, JSON.stringify(data, null, 4), { encoding: 'utf8', mode: 0o600 })
   } catch (error) {
     return Promise.reject(new Error(`Error writing OAuth data: ${error}`))
   }
@@ -52,7 +55,7 @@ export async function getAuth0Data(auth0FilePath: string): Promise<Auth0Data> {
 
 export async function setAuth0Data(auth0FilePath: string, data: Auth0Data): Promise<void> {
   try {
-    await fs.writeFile(auth0FilePath, JSON.stringify(data, null, 4), 'utf8')
+    await fs.writeFile(auth0FilePath, JSON.stringify(data, null, 4), { encoding: 'utf8', mode: 0o600 })
   } catch (error) {
     return Promise.reject(new Error(`Error writing Auth0 data: ${error}`))
   }
@@ -102,7 +105,7 @@ function generateRandomString(length: number): string {
   const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
   let result = ''
   for (let i = 0; i < length; i++) {
-    const randomIndex = Math.floor(Math.random() * characters.length)
+    const randomIndex = crypto.randomInt(characters.length)
     result += characters.charAt(randomIndex)
   }
   return result

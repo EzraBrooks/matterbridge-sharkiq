@@ -120,3 +120,6 @@ dist
 .pnp.*
 
 *.DS_Store
+# Shark tokens from scripts/dump.mjs
+.tokens/
+package.json.prepack

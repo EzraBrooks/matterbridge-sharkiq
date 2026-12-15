@@ -1,8 +1,9 @@
-import type { Logger } from 'homebridge'
+// Modified for matterbridge-sharkiq: the Homebridge Login class is removed,
+// the callback's state is verified, and pasted callback URLs are parsed.
 
 import { join } from 'node:path'
 
-import { generateURL, getAuthData, getOAuthData, removeFile, setAuth0Data, setAuthData } from './config.js'
+import { getOAuthData, removeFile, setAuth0Data, setAuthData } from './config.js'
 import { global_vars } from './sharkiq-js/const.js'
 import { addSeconds } from './utils.js'
 
@@ -38,12 +39,16 @@ export async function exchangeOAuthCodeForAuthTokens(
   app_id?: string,
   app_secret?: string,
   log?: LoginLogger,
+  state?: string,
 ): Promise<void> {
   const oauthConfig = europe ? global_vars.EU_OAUTH : global_vars.OAUTH
   const loginUrl = europe ? global_vars.EU_LOGIN_URL : global_vars.LOGIN_URL
   const resolvedAppId = app_id || (europe ? global_vars.EU_SHARK_APP_ID : global_vars.SHARK_APP_ID)
   const resolvedAppSecret = app_secret || (europe ? global_vars.EU_SHARK_APP_SECRET : global_vars.SHARK_APP_SECRET)
   const oAuthData = await getOAuthData(oauth_file)
+  if (state !== undefined && state !== oAuthData.state) {
+    return Promise.reject(new Error('The pasted callback URL belongs to a different sign-in attempt. Generate a fresh login URL and try again.'))
+  }
 
   const data = {
     grant_type: 'authorization_code',
@@ -102,7 +107,7 @@ export async function exchangeOAuthCodeForAuthTokens(
       app_secret: resolvedAppSecret,
       token: tokenData.id_token,
     }),
-  // eslint-disable-next-line no-undef -- RequestInit is a global DOM type validated by tsc
+
   } as RequestInit
 
   const response2 = await fetch(`${loginUrl}/api/v1/token_sign_in`, reqData2)
@@ -119,67 +124,32 @@ export async function exchangeOAuthCodeForAuthTokens(
     `expiration: ${aylaTokenData.expiration}`,
   ].join(', '))
 
-  await setAuthData(auth_file, aylaTokenData as unknown as import('./type').AuthData)
+  await setAuthData(auth_file, aylaTokenData as unknown as import('./type.js').AuthData)
   await removeFile(oauth_file).catch(() => undefined)
 }
 
-export class Login {
-  public log: Logger
-  public auth_file: string
-  public oauth_file: string
-  public app_id: string
-  public app_secret: string
-  public oAuthCode: string
-  public europe: boolean
-
-  constructor(log: Logger, auth_file: string, oauth_file: string, oAuthCode: string, europe = false, app_id?: string, app_secret?: string) {
-    this.log = log
-    this.auth_file = auth_file
-    this.oauth_file = oauth_file
-    this.oAuthCode = oAuthCode
-    this.europe = europe
-    this.app_id = app_id || (europe ? global_vars.EU_SHARK_APP_ID : global_vars.SHARK_APP_ID)
-    this.app_secret = app_secret || (europe ? global_vars.EU_SHARK_APP_SECRET : global_vars.SHARK_APP_SECRET)
+/**
+ * Accept what a user pastes after signing in: the full
+ * `com.sharkninja.shark://...callback?code=...&state=...` URL, or just the code.
+ */
+export function parseCallback(input: string): { code: string, state?: string } {
+  const trimmed = input.trim()
+  if (trimmed === '') {
+    throw new Error('Nothing was pasted. Paste the callback URL (or code) from the sign-in page.')
   }
-
-  public async checkLogin(): Promise<void> {
-    try {
-      await getAuthData(this.auth_file)
-      this.log.debug('Already logged in to Shark')
-    } catch {
-      this.log.debug('Not logged in to Shark')
-      // OAuth is the only login this plugin implements. There used to be an
-      // email/password branch here as well, but the caller has only ever passed
-      // empty strings for those, so it could not run - and the message it would
-      // have printed, that browser login is disabled on this platform, was not
-      // true of any platform.
-      if (this.oAuthCode === '') {
-        try {
-          const url = await generateURL(this.oauth_file, this.europe)
-          return Promise.reject(new Error(`Please login to Shark using the following URL: ${url}`))
-        } catch (error) {
-          return Promise.reject(error)
-        }
-      } else {
-        try {
-          await this.loginCallback(this.oAuthCode)
-        } catch (error) {
-          this.log.warn('OAuth data not found with OAuth code set. Please clear the OAuth code and try again.')
-          return Promise.reject(error)
-        }
-      }
-    }
+  if (!trimmed.includes('://') && !trimmed.includes('code=')) {
+    return { code: trimmed }
   }
-
-  private async loginCallback(code: string): Promise<void> {
-    await exchangeOAuthCodeForAuthTokens(
-      this.auth_file,
-      this.oauth_file,
-      code,
-      this.europe,
-      this.app_id,
-      this.app_secret,
-      this.log,
-    )
+  const query = trimmed.includes('?')
+    ? trimmed.slice(trimmed.indexOf('?') + 1)
+    : trimmed
+  const params = new URLSearchParams(query.split('#')[0])
+  const code = params.get('code')
+  if (!code) {
+    const error = params.get('error_description') ?? params.get('error')
+    throw new Error(error
+      ? `SharkNinja sign-in failed: ${error}`
+      : 'No "code" found in the pasted URL. Copy the full URL the sign-in page redirected to.')
   }
+  return { code, state: params.get('state') ?? undefined }
 }

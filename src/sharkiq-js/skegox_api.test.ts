@@ -5,7 +5,7 @@ import { join } from 'node:path'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { SkegoxApi } from './skegox_api.js'
+import { available, create_skegox_api, describeState, getPropertyValues, init, listDevices, setProperty } from './skegox_api.js'
 
 const log = {
   debug: vi.fn(),
@@ -110,11 +110,11 @@ describe('skegoxApi', () => {
 
   it('discovers the household and maps vacuums by their Ayla DSN', async () => {
     stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await expect(api.init()).resolves.toBe(1)
-    expect(api.available('DSN123')).toBe(true)
-    expect(api.available(' dsn123 ')).toBe(true)
-    expect(api.available('OTHER')).toBe(false)
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await expect(init(api)).resolves.toBe(1)
+    expect(available(api, 'DSN123')).toBe(true)
+    expect(available(api, ' dsn123 ')).toBe(true)
+    expect(available(api, 'OTHER')).toBe(false)
   })
 
   it('names a vacuum the registry has no name for, rather than calling it "unnamed"', async () => {
@@ -154,19 +154,19 @@ describe('skegoxApi', () => {
       }
     }))
 
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await init(api)
 
-    const [device] = api.listDevices()
+    const [device] = listDevices(api)
     expect(device.name).not.toBe('unnamed')
     expect(device.name).toBe('Shark ABCD')
   })
 
   it('sends commands as a desired-state shadow patch', async () => {
     const fetchMock = stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    await api.setProperty('dsn123', 'Operating_Mode', 2)
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await init(api)
+    await setProperty(api, 'dsn123', 'Operating_Mode', 2)
 
     const patch = fetchMock.mock.calls.find(([, options]) => options?.method === 'PATCH')
     expect(patch).toBeDefined()
@@ -183,8 +183,8 @@ describe('skegoxApi', () => {
   it('refreshes an expired token first and stores the rotated refresh token', async () => {
     const fetchMock = stubFetch()
     const file = writeAuth0File(dir, -1000)
-    const api = new SkegoxApi(log, file)
-    await api.init()
+    const api = create_skegox_api(log, file)
+    await init(api)
 
     expect(fetchMock.mock.calls[0][0]).toContain('/oauth/token')
     const saved = JSON.parse(readFileSync(file, 'utf8'))
@@ -193,9 +193,9 @@ describe('skegoxApi', () => {
 
   it('retries a command once with a fresh token after a 401', async () => {
     const fetchMock = stubFetch({ failFirstPatch: true })
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    await api.setProperty('DSN123', 'Operating_Mode', 2)
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await init(api)
+    await setProperty(api, 'DSN123', 'Operating_Mode', 2)
 
     const patches = fetchMock.mock.calls.filter(([, options]) => options?.method === 'PATCH')
     expect(patches).toHaveLength(2)
@@ -205,22 +205,22 @@ describe('skegoxApi', () => {
 
   it('rejects init when no token set is stored', async () => {
     stubFetch()
-    const api = new SkegoxApi(log, join(dir, 'missing.json'))
-    await expect(api.init()).rejects.toThrow()
+    const api = create_skegox_api(log, join(dir, 'missing.json'))
+    await expect(init(api)).rejects.toThrow()
   })
 
   it('rejects a command for an unmapped vacuum', async () => {
     stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    await expect(api.setProperty('UNKNOWN', 'Operating_Mode', 2)).rejects.toThrow('not mapped')
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await init(api)
+    await expect(setProperty(api, 'UNKNOWN', 'Operating_Mode', 2)).rejects.toThrow('not mapped')
   })
 
   it('reads live state keyed by clean property names', async () => {
     stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    const values = await api.getPropertyValues('DSN123')
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await init(api)
+    const values = await getPropertyValues(api, 'DSN123')
     expect(values.Battery_Capacity).toBe(88)
     expect(values.Operating_Mode).toBe(2)
     expect(values.DockedStatus).toBe(0)
@@ -228,9 +228,9 @@ describe('skegoxApi', () => {
 
   it('describes the shadow state for a mapped vacuum', async () => {
     stubFetch()
-    const api = new SkegoxApi(log, writeAuth0File(dir))
-    await api.init()
-    const state = await api.describeState('DSN123')
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await init(api)
+    const state = await describeState(api, 'DSN123')
     expect(state).toContain('desired Operating_Mode=')
     expect(state).toContain('connected=')
   })
