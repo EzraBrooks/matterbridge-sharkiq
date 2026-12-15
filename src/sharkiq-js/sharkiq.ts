@@ -1,4 +1,5 @@
-import type { Logger } from 'homebridge'
+// Modified for matterbridge-sharkiq: the SharkIqVacuum class is now a plain
+// record with module functions.
 
 import type { AylaApi } from './ayla_api.js'
 import type { SkegoxApi } from './skegox_api.js'
@@ -6,8 +7,10 @@ import type { SkegoxApi } from './skegox_api.js'
 import { Buffer, transcode } from 'node:buffer'
 
 import { safeJsonParse } from '../utils.js'
+import { attempt_refresh, get_auth_header, makeRequest } from './ayla_api.js'
 import { global_vars } from './const.js'
 import { ERROR_MESSAGES, OperatingModes, PowerModes, Properties } from './properties.js'
+import { available, describeState, getPropertyValues, setProperty } from './skegox_api.js'
 
 // Strip text from property name
 function _clean_property_name(raw_property_name: string): string {
@@ -20,7 +23,7 @@ function _clean_property_name(raw_property_name: string): string {
 }
 
 const ERROR_DELAY = 10000
-const TIMEOUT_DELAY = 30000
+export const TIMEOUT_DELAY = 30000
 /**
  * Describe whether a vacuum reports a room list, for the debug log.
  *
@@ -455,7 +458,7 @@ export interface VacuumFault {
 }
 
 /** Reads a number the API may report as a number or a string. */
-function readNumber(raw: unknown): number | undefined {
+export function readNumber(raw: unknown): number | undefined {
   if (typeof raw === 'number') {
     return Number.isFinite(raw)
       ? raw
@@ -565,15 +568,14 @@ export interface DeviceDct {
   product_name: string
 }
 
-interface Log extends Logger {
+export interface Log {
   warn: (message: string, ...args: any[]) => void
   debug: (message: string, ...args: any[]) => void
   info: (message: string, ...args: any[]) => void
-  success: (message: string, ...args: any[]) => void
   error: (message: string, ...args: any[]) => void
 }
 
-class SharkIqVacuum {
+interface SharkIqVacuum {
   ayla_api: AylaApi
   _dsn: string
   _key: string
@@ -586,7 +588,7 @@ class SharkIqVacuum {
   europe: boolean
   _name: string
   _firmware_version: string
-  log: Logger
+  log: Log
   _error: string | null
   skegox: SkegoxApi | null
   /**
@@ -597,552 +599,517 @@ class SharkIqVacuum {
   newApiOnly: boolean
   /** Per-vacuum overrides for the V3 room-clean payload (#41) */
   roomCleanOptions: RoomCleanOptions
+}
 
-  // Shark IQ vacuum entity
-  constructor(ayla_api: AylaApi, device_dct: DeviceDct, log: Log, europe = false) {
-    this.ayla_api = ayla_api
-    this._dsn = device_dct.dsn
-    this._key = device_dct.key
-    this._oem_model_number = device_dct.oem_model
-    this._vac_model_number = ''
-    this._vac_serial_number = ''
-    this.properties_full = {}
-    this.property_values = {}
-    this._settable_properties = null
-    this.europe = europe
-    this._name = device_dct.product_name
-    this._firmware_version = ''
-    this.log = log
-    this._error = null
-    this.skegox = null
-    this.newApiOnly = false
-    this.roomCleanOptions = {}
+// Shark IQ vacuum entity
+function create_shark_vacuum(ayla_api: AylaApi, device_dct: DeviceDct, log: Log, europe = false): SharkIqVacuum {
+  const vacuum = {} as SharkIqVacuum
+  vacuum.ayla_api = ayla_api
+  vacuum._dsn = device_dct.dsn
+  vacuum._key = device_dct.key
+  vacuum._oem_model_number = device_dct.oem_model
+  vacuum._vac_model_number = ''
+  vacuum._vac_serial_number = ''
+  vacuum.properties_full = {}
+  vacuum.property_values = {}
+  vacuum._settable_properties = null
+  vacuum.europe = europe
+  vacuum._name = device_dct.product_name
+  vacuum._firmware_version = ''
+  vacuum.log = log
+  vacuum._error = null
+  vacuum.skegox = null
+  vacuum.newApiOnly = false
+  vacuum.roomCleanOptions = {}
+  return vacuum
+}
+
+// Get current operating mode
+function operating_mode(vacuum: SharkIqVacuum): number {
+  return get_property_value(vacuum, Properties.OPERATING_MODE)
+}
+
+// Get current docked status
+function docked_status(vacuum: SharkIqVacuum): number {
+  return get_property_value(vacuum, Properties.DOCKED_STATUS)
+}
+
+// Get current power mode
+function power_mode(vacuum: SharkIqVacuum): number {
+  return get_property_value(vacuum, Properties.POWER_MODE)
+}
+
+/** Battery percentage and charging state, normalised (#88). */
+function battery(vacuum: SharkIqVacuum): VacuumBattery {
+  return readVacuumBattery(
+    get_property_value(vacuum, Properties.BATTERY_CAPACITY),
+    get_property_value(vacuum, Properties.CHARGING_STATUS),
+  )
+}
+
+/** The fault the vacuum is reporting, or undefined when all is well (#88). */
+function fault(vacuum: SharkIqVacuum): VacuumFault | undefined {
+  return readVacuumFault(
+    get_property_value(vacuum, Properties.ERROR_CODE),
+    get_property_value(vacuum, Properties.EXTENDED_ERROR_CODE),
+  )
+}
+
+/** Water tank state (#88). */
+function water_tank(vacuum: SharkIqVacuum): WaterTank {
+  return readWaterTank(
+    get_property_value(vacuum, Properties.WATER_TANK_INSTALLED),
+    get_property_value(vacuum, Properties.WATER_TANK_EMPTY),
+  )
+}
+
+/**
+ * Whether the mop plate is attached (#88). Undefined when the vacuum does not
+ * report it, which is different from reporting that it is off.
+ */
+function mop_plate_attached(vacuum: SharkIqVacuum): boolean | undefined {
+  return readFlag(get_property_value(vacuum, Properties.MOP_PLATE_ATTACHED))
+}
+
+/** Whether the vacuum is currently running a job. */
+function is_running(vacuum: SharkIqVacuum): boolean {
+  return operating_mode(vacuum) === OperatingModes.START
+}
+
+/** Whether a clean is paused. See {@link PAUSED_OPERATING_MODE}. */
+function is_paused(vacuum: SharkIqVacuum): boolean {
+  return operating_mode(vacuum) === PAUSED_OPERATING_MODE
+}
+
+/**
+ * Make the vacuum play a sound so it can be found (#88).
+ *
+ * ⚠️ Untested against real hardware — `Find_Device` is in the property list
+ * every vacuum reports, and 1 is the obvious trigger, but nobody has confirmed
+ * the vacuum acts on it.
+ */
+async function find_device(vacuum: SharkIqVacuum): Promise<void> {
+  await set_property_value(vacuum, Properties.FIND_DEVICE, 1)
+}
+
+// Update vacuum details such as the model and serial number. These come
+// from optional properties, so a vacuum that does not report them must not
+// take the whole plugin down with it (#85).
+function _update_metadata(vacuum: SharkIqVacuum): void {
+  const model_and_serial = get_property_value(vacuum, Properties.DEVICE_SERIAL_NUMBER)
+  if (typeof model_and_serial === 'string' && model_and_serial.trim() !== '') {
+    const model_serial_split = model_and_serial.split(/(\s+)/).filter((e) => {
+      return e.trim().length > 0
+    })
+    vacuum._vac_model_number = model_serial_split[0] ?? ''
+    vacuum._vac_serial_number = model_serial_split[1] ?? ''
+  } else {
+    vacuum.log.debug(`No model or serial number reported for ${vacuum._dsn}.`)
+  }
+  vacuum._firmware_version = get_property_value(vacuum, Properties.ROBOT_FIRMWARE_VERSION) ?? ''
+}
+
+// Get url for the endpoint of the setting a property API
+function set_property_endpoint(vacuum: SharkIqVacuum, property_name): string {
+  return `${vacuum.europe ? global_vars.EU_DEVICE_URL : global_vars.DEVICE_URL}`
+    + `/apiv1/dsns/${vacuum._dsn}/properties/${property_name}/datapoints.json`
+}
+
+// Get a device property value
+function get_property_value(vacuum: SharkIqVacuum, property_name) {
+  if (property_name.value) {
+    property_name = property_name.value
+  }
+  return vacuum.property_values[property_name]
+}
+
+// Set a device property value
+async function set_property_value(vacuum: SharkIqVacuum, property_name, value, attempt = 0): Promise<void> {
+  if (property_name.value) {
+    property_name = property_name.value
+  }
+  if (value.value) {
+    value = value.value
   }
 
-  // Get oem model number
-  get oem_model_number(): string {
-    return this._oem_model_number
-  }
-
-  // Get vacuum model number
-  get vac_model_number(): string {
-    return this._vac_model_number
-  }
-
-  // Get vacuum serial number
-  get vac_serial_number(): string {
-    return this._vac_serial_number
-  }
-
-  // Get vacuum name
-  get name(): string {
-    return this._name
-  }
-
-  // Get device serial number
-  get serial_number(): string {
-    return this._dsn
-  }
-
-  // Get current operating mode
-  operating_mode(): number {
-    return this.get_property_value(Properties.OPERATING_MODE)
-  }
-
-  // Get current docked status
-  docked_status(): number {
-    return this.get_property_value(Properties.DOCKED_STATUS)
-  }
-
-  // Get current power mode
-  power_mode(): number {
-    return this.get_property_value(Properties.POWER_MODE)
-  }
-
-  /** Battery percentage and charging state, normalised (#88). */
-  battery(): VacuumBattery {
-    return readVacuumBattery(
-      this.get_property_value(Properties.BATTERY_CAPACITY),
-      this.get_property_value(Properties.CHARGING_STATUS),
-    )
-  }
-
-  /** The fault the vacuum is reporting, or undefined when all is well (#88). */
-  fault(): VacuumFault | undefined {
-    return readVacuumFault(
-      this.get_property_value(Properties.ERROR_CODE),
-      this.get_property_value(Properties.EXTENDED_ERROR_CODE),
-    )
-  }
-
-  /** Water tank state (#88). */
-  water_tank(): WaterTank {
-    return readWaterTank(
-      this.get_property_value(Properties.WATER_TANK_INSTALLED),
-      this.get_property_value(Properties.WATER_TANK_EMPTY),
-    )
-  }
-
-  /**
-   * Whether the mop plate is attached (#88). Undefined when the vacuum does not
-   * report it, which is different from reporting that it is off.
-   */
-  mop_plate_attached(): boolean | undefined {
-    return readFlag(this.get_property_value(Properties.MOP_PLATE_ATTACHED))
-  }
-
-  /** Whether the vacuum is currently running a job. */
-  is_running(): boolean {
-    return this.operating_mode() === OperatingModes.START
-  }
-
-  /** Whether a clean is paused. See {@link PAUSED_OPERATING_MODE}. */
-  is_paused(): boolean {
-    return this.operating_mode() === PAUSED_OPERATING_MODE
-  }
-
-  /**
-   * Make the vacuum play a sound so it can be found (#88).
-   *
-   * ⚠️ Untested against real hardware — `Find_Device` is in the property list
-   * every vacuum reports, and 1 is the obvious trigger, but nobody has confirmed
-   * the vacuum acts on it.
-   */
-  async find_device(): Promise<void> {
-    await this.set_property_value(Properties.FIND_DEVICE, 1)
-  }
-
-  // Update vacuum details such as the model and serial number. These come
-  // from optional properties, so a vacuum that does not report them must not
-  // take the whole plugin down with it (#85).
-  _update_metadata(): void {
-    const model_and_serial = this.get_property_value(Properties.DEVICE_SERIAL_NUMBER)
-    if (typeof model_and_serial === 'string' && model_and_serial.trim() !== '') {
-      const model_serial_split = model_and_serial.split(/(\s+)/).filter((e) => {
-        return e.trim().length > 0
-      })
-      this._vac_model_number = model_serial_split[0] ?? ''
-      this._vac_serial_number = model_serial_split[1] ?? ''
-    } else {
-      this.log.debug(`No model or serial number reported for ${this._dsn}.`)
-    }
-    this._firmware_version = this.get_property_value(Properties.ROBOT_FIRMWARE_VERSION) ?? ''
-  }
-
-  // Get url for the endpoint of the setting a property API
-  set_property_endpoint(property_name): string {
-    return `${this.europe ? global_vars.EU_DEVICE_URL : global_vars.DEVICE_URL}`
-      + `/apiv1/dsns/${this._dsn}/properties/${property_name}/datapoints.json`
-  }
-
-  // Get a device property value
-  get_property_value(property_name) {
-    if (property_name.value) {
-      property_name = property_name.value
-    }
-    return this.property_values[property_name]
-  }
-
-  // Set a device property value
-  async set_property_value(property_name, value, attempt = 0): Promise<void> {
-    if (property_name.value) {
-      property_name = property_name.value
-    }
-    if (value.value) {
-      value = value.value
-    }
-
-    // Newer vacuums only act on commands sent through the newer SharkNinja
-    // API - the Ayla request below succeeds but the vacuum ignores it (#68).
-    // Try the new API first when this vacuum is known to it, and fall back
-    // to Ayla on any error so older setups keep working.
-    if (this.skegox?.available(this._dsn)) {
-      try {
-        await this.skegox.setProperty(this._dsn, property_name, value)
-        this.log.debug(`Set property ${property_name} to ${value} via the new SharkNinja API.`)
-        this.properties_full[property_name] = value
-        // Read the state back shortly after a mode command, to show in the
-        // debug log whether the vacuum actually picked the command up
-        if (property_name === Properties.OPERATING_MODE) {
-          setTimeout(async () => {
-            try {
-              this.log.debug(`New-API state check for ${this._dsn}: ${await this.skegox!.describeState(this._dsn)}`)
-            } catch (error) {
-              this.log.debug(`New-API state check failed for ${this._dsn}: ${error}`)
-            }
-          }, 4000)
-        }
-        return
-      } catch (error) {
-        if (this.newApiOnly) {
-          this.log.warn(`Unable to set ${property_name} on ${this._dsn} (${error}).`)
-          return
-        }
-        this.log.debug(`New SharkNinja API could not set ${property_name} (${error}), falling back to the Ayla API.`)
-      }
-    }
-
-    const end_point = this.set_property_endpoint(`SET_${property_name}`)
-    const data = {
-      datapoint: { value },
-    }
+  // Newer vacuums only act on commands sent through the newer SharkNinja
+  // API - the Ayla request below succeeds but the vacuum ignores it (#68).
+  // Try the new API first when this vacuum is known to it, and fall back
+  // to Ayla on any error so older setups keep working.
+  if (vacuum.skegox && available(vacuum.skegox, vacuum._dsn)) {
     try {
-      const auth_header = await this.ayla_api.auth_header()
-      const resp = await this.ayla_api.makeRequest('POST', end_point, data, auth_header)
-      if (resp.ok !== true) {
-        // Check if this is an authentication error (401) that requires token refresh
-        if (resp.status === 401) {
-          this.log.debug(`Authentication error setting property ${property_name}, attempting token refresh`)
-          const status = await this.ayla_api.attempt_refresh(attempt, false)
-          if (!status && attempt === 1) {
-            this.log.warn(`Failed to set property ${property_name} after authentication retry`)
-            return
-          } else {
-            await this.set_property_value(property_name, value, attempt + 1)
-            return
+      await setProperty(vacuum.skegox, vacuum._dsn, property_name, value)
+      vacuum.log.debug(`Set property ${property_name} to ${value} via the new SharkNinja API.`)
+      vacuum.properties_full[property_name] = value
+      // Read the state back shortly after a mode command, to show in the
+      // debug log whether the vacuum actually picked the command up
+      if (property_name === Properties.OPERATING_MODE) {
+        setTimeout(async () => {
+          try {
+            vacuum.log.debug(`New-API state check for ${vacuum._dsn}: ${await describeState(vacuum.skegox!, vacuum._dsn)}`)
+          } catch (error) {
+            vacuum.log.debug(`New-API state check failed for ${vacuum._dsn}: ${error}`)
           }
-        } else {
-          // For non-authentication errors, log as debug since vacuum may still function
-          this.log.debug(`Unable to set property ${property_name} to ${value} (Status: ${resp.status}). This may be normal depending on device state.`)
-          this.log.debug(`API Response: ${resp.response}`)
-          return
-        }
+        }, 4000)
       }
-      // Log the successful outcome too, so a start/stop command that the API
-      // accepts (but the vacuum then ignores) can be told apart from one the
-      // API rejects (#68).
-      this.log.debug(`Set property ${property_name} to ${value} accepted by Shark (Status: ${resp.status}).`)
-      this.properties_full[property_name] = value
-    } catch {
-      this.log.debug('Promise Rejected with setting property value.')
-    }
-  }
-
-  // Get the url for the endpoint that gets property values
-  get update_url(): string {
-    return `${this.europe ? global_vars.EU_DEVICE_URL : global_vars.DEVICE_URL}/apiv1/dsns/${this.serial_number}/properties.json`
-  }
-
-  // Get properties
-  async update(property_list, attempt = 0): Promise<number> {
-    if (property_list) {
-      if (!Array.isArray(property_list)) {
-        property_list = [property_list]
-      }
-    }
-    const full_update = !property_list
-    const url = this.update_url
-    try {
-      // A vacuum the Ayla account has never heard of has no properties there
-      // to read, and asking anyway returns an error for every poll. The newer
-      // API is the only source of state for it, full updates included (#91).
-      if (this.newApiOnly) {
-        return await this._apply_skegox_state()
-          ? 0
-          : ERROR_DELAY
-      }
-      // Newer vacuums no longer report fresh state to the Ayla API, so read
-      // the live state from the newer SharkNinja API when this vacuum is on
-      // it (#68). Full updates still go to Ayla afterwards for the device
-      // metadata, with the live state overlaid on top at the end.
-      if (!full_update && property_list.length !== 0 && await this._apply_skegox_state()) {
-        return 0
-      }
-      if (!full_update && property_list.length !== 0) {
-        const params = new URLSearchParams()
-        property_list.forEach((property) => {
-          params.append('names[]', `GET_${property}`)
-        })
-        const auth_header = await this.ayla_api.auth_header()
-        const resp = await this.ayla_api.makeRequest('GET', `${url}?${params.toString()}`, null, auth_header)
-        try {
-          // Use safe JSON parsing utility
-          const parseResult = safeJsonParse(resp.response)
-          if (!parseResult.success) {
-            this.log.warn(`Error parsing JSON response for properties: ${property_list.join(', ')}`)
-            this.log.debug(`Parse Error: ${parseResult.error}`)
-            this.log.debug(`Raw API Response: ${resp.response}`)
-            this.log.debug(`Response Status: ${resp.status}`)
-            this.log.debug(`Response OK: ${resp.ok}`)
-            return ERROR_DELAY
-          }
-
-          const properties = parseResult.data
-          if (resp.status === 429) {
-            this.log.debug('API Error: Too many requests')
-            this.log.debug('Waiting an extra 30 seconds before retrying...')
-            return TIMEOUT_DELAY
-          } else if (resp.status === 500) {
-            // Handle 500 server errors gracefully
-            this.log.error(`Server error (500) - API temporarily unavailable. Status: ${resp.status}, Error: ${properties.error
-              ? JSON.stringify(properties.error)
-              : 'Internal server error'}`)
-            return ERROR_DELAY
-          } else if (resp.ok !== true) {
-            this.log.warn('Error getting property values', property_list.join(', '))
-            this.log.debug(`Raw API Response: ${resp.response}`)
-            this.log.error(`API Error - Status: ${resp.status}, Error: ${properties.error
-              ? JSON.stringify(properties.error)
-              : 'Unknown error'}`)
-            const status = await this.ayla_api.attempt_refresh(attempt)
-            if (!status && attempt === 1) {
-              return ERROR_DELAY
-            } else {
-              return await this.update(property_list, attempt + 1)
-            }
-          } else {
-            this._do_update(full_update, properties)
-            return 0
-          }
-        } catch (e) {
-          this.log.warn(`Error processing API response for properties: ${property_list.join(', ')}`)
-          this.log.debug(`Error Message: ${e}`)
-          this.log.debug(`Raw Response: ${resp.response}`)
-          return ERROR_DELAY
-        }
-      } else {
-        const auth_header = await this.ayla_api.auth_header()
-        const resp = await this.ayla_api.makeRequest('GET', url, null, auth_header)
-        try {
-          // Use safe JSON parsing utility
-          const parseResult = safeJsonParse(resp.response)
-          if (!parseResult.success) {
-            this.log.warn('Error parsing JSON response for full property update')
-            this.log.debug(`Parse Error: ${parseResult.error}`)
-            this.log.debug(`Raw API Response (full update): ${resp.response}`)
-            this.log.debug(`Response Status: ${resp.status}`)
-            this.log.debug(`Response OK: ${resp.ok}`)
-            return ERROR_DELAY
-          }
-
-          const properties = parseResult.data
-          if (resp.status === 429) {
-            this.log.debug('API Error: Too many requests')
-            this.log.debug('Waiting an extra 30 seconds before retrying...')
-            return TIMEOUT_DELAY
-          } else if (resp.status === 500) {
-            // Handle 500 server errors gracefully
-            this.log.error(`Server error (500) - API temporarily unavailable. Status: ${resp.status}, Error: ${properties.error
-              ? JSON.stringify(properties.error)
-              : 'Internal server error'}`)
-            return ERROR_DELAY
-          } else if (resp.ok !== true) {
-            this.log.warn('Error getting property values.')
-            this.log.debug(`Raw API Response (full update): ${resp.response}`)
-            this.log.error(`API Error - Status: ${resp.status}, Error: ${properties.error
-              ? JSON.stringify(properties.error)
-              : 'Unknown error'}`)
-            const status = await this.ayla_api.attempt_refresh(attempt)
-            if (!status && attempt === 1) {
-              return ERROR_DELAY
-            } else {
-              return await this.update(property_list, attempt + 1)
-            }
-          } else {
-            this._do_update(full_update, properties)
-            await this._apply_skegox_state()
-            return 0
-          }
-        } catch (e) {
-          this.log.warn('Error processing API response for properties.')
-          this.log.debug(`Error Message: ${e}`)
-          this.log.debug(`Raw Response: ${resp.response}`)
-          return ERROR_DELAY
-        }
-      }
-    } catch (e) {
-      this.log.debug('Promise Rejected with updating properties.')
-      return ERROR_DELAY
-    }
-  }
-
-  // Overlay the live state from the newer SharkNinja API onto the local
-  // property values, for vacuums that are live on it. Returns whether the
-  // overlay happened, so callers know if the Ayla read can be skipped.
-  async _apply_skegox_state(): Promise<boolean> {
-    if (!this.skegox?.available(this._dsn)) {
-      return false
-    }
-    try {
-      const values = await this.skegox.getPropertyValues(this._dsn)
-      this.property_values = {
-        ...this.property_values,
-        ...values,
-      }
-      const names = Object.keys(values)
-      this.log.debug(`Read ${names.length} properties via the new SharkNinja API.`)
-      // The names, not just the count. Asking a reporter to look for a property
-      // in a log that only ever printed a number wasted a round trip on #41 -
-      // "I can't see any mention of a room list" could not have been anything
-      // else, because the list of names was never printed.
-      this.log.debug(`New-API properties: ${names.sort().join(', ')}`)
-      this.log.debug(this.describeRoomList())
-      // Values, not just names. Which of the three area-filter generations the
-      // vacuum actually acts on can only be found by watching which one changes
-      // when a single-room clean is started from the SharkClean app (#41).
-      this.log.debug(`Area filters: ${AREA_FILTER_PROPERTIES.map(name => describeAreaFilter(name, values[name])).join(' | ')}`)
-      return true
+      return
     } catch (error) {
-      this.log.debug(`New SharkNinja API state read failed (${error}), falling back to the Ayla API.`)
-      return false
-    }
-  }
-
-  // Update or set properties locally from update function
-  _do_update(full_update, properties): void {
-    const property_names = properties.map((property) => {
-      return property.property.name
-    })
-    let settable_properties = property_names.map((property_name) => {
-      if (property_name.toUpperCase().substring(0, 3) === 'SET') {
-        return _clean_property_name(property_name)
+      if (vacuum.newApiOnly) {
+        vacuum.log.warn(`Unable to set ${property_name} on ${vacuum._dsn} (${error}).`)
+        return
       }
-      return null
-    })
-    settable_properties = settable_properties.filter((el) => {
-      return el !== null
-    })
-    const readable_properties = {}
-    for (let i = 0; i < properties.length; i++) {
-      if (properties[i].property.name.toUpperCase() !== 'SET') {
-        const property_name = _clean_property_name(properties[i].property.name)
-        readable_properties[property_name] = properties[i]
-      }
-    }
-
-    if (full_update || this._settable_properties === null) {
-      this._settable_properties = settable_properties
-    } else {
-      const combined_settable_properties = this._settable_properties.concat(settable_properties)
-      const result = combined_settable_properties.filter((item, pos) => {
-        return combined_settable_properties.indexOf(item) === pos
-      })
-      this._settable_properties = result
-    }
-
-    if (full_update) {
-      this.properties_full = {}
-    }
-    this.properties_full = {
-      ...this.properties_full,
-      ...readable_properties,
-    }
-
-    for (const [key, value] of Object.entries(readable_properties) as [string, any][]) {
-      this.property_values[key] = value.property.value
+      vacuum.log.debug(`New SharkNinja API could not set ${property_name} (${error}), falling back to the Ayla API.`)
     }
   }
 
-  // Set vacuum operating mode
-  async set_operating_mode(mode: number): Promise<void> {
-    try {
-      const modeName = Object.keys(OperatingModes).find(k => OperatingModes[k] === mode) ?? mode
-      this.log.debug(`Setting operating mode to ${modeName} (${mode}).`)
-      await this.set_property_value(Properties.OPERATING_MODE, mode)
-    } catch {
-      this.log.debug('Promise Rejected with setting opertating mode.')
-    }
+  const end_point = set_property_endpoint(vacuum, `SET_${property_name}`)
+  const data = {
+    datapoint: { value },
   }
-
-  // Encode room list for specifying multiple rooms
-  _encode_room_list(rooms): string {
-    if (!rooms) {
-      return '*'
-    } else if (rooms.length === 0) {
-      return '*'
-    }
-
-    const room_list = this._get_device_room_list()
-
-    let header = '\x80\x01\x0B\xCA\x02'
-
-    let rooms_enc = ''
-    rooms.forEach((room) => {
-      rooms_enc += `${String.fromCharCode(room.length) + room}\n`
-    })
-    rooms_enc = rooms_enc.replace(/\n$/, '')
-
-    const footer = `\x1A${String.fromCharCode(room_list.identifier.length)}${room_list.identifier}`
-
-    const header_byte = String.fromCharCode(0 + 1 + rooms_enc.length + footer.length)
-    header += header_byte
-    header += '\n'
-
-    const latin1Buffer = transcode(Buffer.from(header + rooms_enc + footer), 'utf8', 'latin1')
-    const encoded = Buffer.from(latin1Buffer).toString('base64')
-    return encoded
-  }
-
-  /**
-   * A plain-English line about whether this vacuum reports a room list, for the
-   * debug log.
-   *
-   * Room-specific cleaning (#41) depends entirely on the vacuum publishing
-   * `Robot_Room_List`, and that varies by model and by which API the vacuum is
-   * live on. This says so directly rather than leaving a reporter to infer it
-   * from a property dump.
-   */
-  describeRoomList(): string {
-    return describeRoomList(this.property_values?.[Properties.ROBOT_ROOM_LIST])
-  }
-
-  // Get object of the device room list for starting a clean
-  _get_device_room_list(): { identifier: string, rooms: string[] } {
-    // Many models never report Robot_Room_List at all. This used to call .split()
-    // on undefined and throw, which aborted Matter registration entirely and left
-    // the owner with no accessories - after the cached HAP ones had already been
-    // removed.
-    const room_list = this.get_property_value(Properties.ROBOT_ROOM_LIST)
-    if (typeof room_list !== 'string' || room_list === '') {
-      return { identifier: '', rooms: [] }
-    }
-    const split = room_list.split(':')
-    return {
-      identifier: split[0],
-      rooms: split.slice(1),
-    }
-  }
-
-  // Get device room list (will output * for all)
-  get_room_list() {
-    return this._get_device_room_list().rooms
-  }
-
-  // Start the vacuum cleaning
-  async clean_rooms(rooms): Promise<void> {
-    try {
-      // Only write an area filter for a genuine room-specific clean. For a
-      // whole-house clean (no rooms) we send START on its own, the same as the
-      // physical button and the Shark app. Writing the placeholder '*' area
-      // filter first told the vacuum to clean an empty set of areas, so it
-      // accepted START but never left the dock (#68).
-      if (rooms && rooms.length > 0) {
-        // Which generation of the area filter this vacuum listens to decides
-        // both the property AND the encoding - V3 is JSON, V2 a binary blob, so
-        // the two are not interchangeable (#41).
-        const property = chooseAreaFilterProperty(this.property_values)
-        const payload = property === 'AreasToClean_V3'
-          ? encodeRoomListV3(rooms, this._get_device_room_list().identifier, this.roomCleanOptions)
-          : this._encode_room_list(rooms)
-        this.log.debug(`Starting a clean of ${rooms.length} room(s) via ${property}: ${payload}`)
-        await this.set_property_value(property, payload)
+  try {
+    const auth_header = await get_auth_header(vacuum.ayla_api)
+    const resp = await makeRequest(vacuum.ayla_api, 'POST', end_point, data, auth_header)
+    if (resp.ok !== true) {
+      // Check if this is an authentication error (401) that requires token refresh
+      if (resp.status === 401) {
+        vacuum.log.debug(`Authentication error setting property ${property_name}, attempting token refresh`)
+        const status = await attempt_refresh(vacuum.ayla_api, attempt, false)
+        if (!status && attempt === 1) {
+          vacuum.log.warn(`Failed to set property ${property_name} after authentication retry`)
+          return
+        } else {
+          await set_property_value(vacuum, property_name, value, attempt + 1)
+          return
+        }
       } else {
-        this.log.debug('Starting a whole-house clean.')
+        // For non-authentication errors, log as debug since vacuum may still function
+        vacuum.log.debug(`Unable to set property ${property_name} to ${value} (Status: ${resp.status}). This may be normal depending on device state.`)
+        vacuum.log.debug(`API Response: ${resp.response}`)
+        return
       }
-      await this.set_operating_mode(OperatingModes.START)
-    } catch {
-      this.log.debug('Promise Rejected with starting clean.')
     }
-  }
-
-  // Stop or cancel a vacuum cleaning
-  async cancel_clean(): Promise<void> {
-    try {
-      await this.set_operating_mode(OperatingModes.RETURN)
-    } catch {
-      this.log.debug('Promise Rejected with canceling clean.')
-    }
+    // Log the successful outcome too, so a start/stop command that the API
+    // accepts (but the vacuum then ignores) can be told apart from one the
+    // API rejects (#68).
+    vacuum.log.debug(`Set property ${property_name} to ${value} accepted by Shark (Status: ${resp.status}).`)
+    vacuum.properties_full[property_name] = value
+  } catch {
+    vacuum.log.debug('Promise Rejected with setting property value.')
   }
 }
 
-export { OperatingModes, PowerModes, Properties, SharkIqVacuum }
+// Get the url for the endpoint that gets property values
+function update_url(vacuum: SharkIqVacuum): string {
+  return `${vacuum.europe ? global_vars.EU_DEVICE_URL : global_vars.DEVICE_URL}/apiv1/dsns/${vacuum._dsn}/properties.json`
+}
+
+// Get properties
+async function update(vacuum: SharkIqVacuum, property_list, attempt = 0): Promise<number> {
+  if (property_list) {
+    if (!Array.isArray(property_list)) {
+      property_list = [property_list]
+    }
+  }
+  const full_update = !property_list
+  const url = update_url(vacuum)
+  try {
+    // A vacuum the Ayla account has never heard of has no properties there
+    // to read, and asking anyway returns an error for every poll. The newer
+    // API is the only source of state for it, full updates included (#91).
+    if (vacuum.newApiOnly) {
+      return await _apply_skegox_state(vacuum)
+        ? 0
+        : ERROR_DELAY
+    }
+    // Newer vacuums no longer report fresh state to the Ayla API, so read
+    // the live state from the newer SharkNinja API when this vacuum is on
+    // it (#68). Full updates still go to Ayla afterwards for the device
+    // metadata, with the live state overlaid on top at the end.
+    if (!full_update && property_list.length !== 0 && await _apply_skegox_state(vacuum)) {
+      return 0
+    }
+    if (!full_update && property_list.length !== 0) {
+      const params = new URLSearchParams()
+      property_list.forEach((property) => {
+        params.append('names[]', `GET_${property}`)
+      })
+      const auth_header = await get_auth_header(vacuum.ayla_api)
+      const resp = await makeRequest(vacuum.ayla_api, 'GET', `${url}?${params.toString()}`, null, auth_header)
+      try {
+        // Use safe JSON parsing utility
+        const parseResult = safeJsonParse(resp.response)
+        if (!parseResult.success) {
+          vacuum.log.warn(`Error parsing JSON response for properties: ${property_list.join(', ')}`)
+          vacuum.log.debug(`Parse Error: ${parseResult.error}`)
+          vacuum.log.debug(`Raw API Response: ${resp.response}`)
+          vacuum.log.debug(`Response Status: ${resp.status}`)
+          vacuum.log.debug(`Response OK: ${resp.ok}`)
+          return ERROR_DELAY
+        }
+
+        const properties = parseResult.data
+        if (resp.status === 429) {
+          vacuum.log.debug('API Error: Too many requests')
+          vacuum.log.debug('Waiting an extra 30 seconds before retrying...')
+          return TIMEOUT_DELAY
+        } else if (resp.status === 500) {
+          // Handle 500 server errors gracefully
+          vacuum.log.error(`Server error (500) - API temporarily unavailable. Status: ${resp.status}, Error: ${properties.error
+            ? JSON.stringify(properties.error)
+            : 'Internal server error'}`)
+          return ERROR_DELAY
+        } else if (resp.ok !== true) {
+          vacuum.log.warn('Error getting property values', property_list.join(', '))
+          vacuum.log.debug(`Raw API Response: ${resp.response}`)
+          vacuum.log.error(`API Error - Status: ${resp.status}, Error: ${properties.error
+            ? JSON.stringify(properties.error)
+            : 'Unknown error'}`)
+          const status = await attempt_refresh(vacuum.ayla_api, attempt)
+          if (!status && attempt === 1) {
+            return ERROR_DELAY
+          } else {
+            return await update(vacuum, property_list, attempt + 1)
+          }
+        } else {
+          _do_update(vacuum, full_update, properties)
+          return 0
+        }
+      } catch (e) {
+        vacuum.log.warn(`Error processing API response for properties: ${property_list.join(', ')}`)
+        vacuum.log.debug(`Error Message: ${e}`)
+        vacuum.log.debug(`Raw Response: ${resp.response}`)
+        return ERROR_DELAY
+      }
+    } else {
+      const auth_header = await get_auth_header(vacuum.ayla_api)
+      const resp = await makeRequest(vacuum.ayla_api, 'GET', url, null, auth_header)
+      try {
+        // Use safe JSON parsing utility
+        const parseResult = safeJsonParse(resp.response)
+        if (!parseResult.success) {
+          vacuum.log.warn('Error parsing JSON response for full property update')
+          vacuum.log.debug(`Parse Error: ${parseResult.error}`)
+          vacuum.log.debug(`Raw API Response (full update): ${resp.response}`)
+          vacuum.log.debug(`Response Status: ${resp.status}`)
+          vacuum.log.debug(`Response OK: ${resp.ok}`)
+          return ERROR_DELAY
+        }
+
+        const properties = parseResult.data
+        if (resp.status === 429) {
+          vacuum.log.debug('API Error: Too many requests')
+          vacuum.log.debug('Waiting an extra 30 seconds before retrying...')
+          return TIMEOUT_DELAY
+        } else if (resp.status === 500) {
+          // Handle 500 server errors gracefully
+          vacuum.log.error(`Server error (500) - API temporarily unavailable. Status: ${resp.status}, Error: ${properties.error
+            ? JSON.stringify(properties.error)
+            : 'Internal server error'}`)
+          return ERROR_DELAY
+        } else if (resp.ok !== true) {
+          vacuum.log.warn('Error getting property values.')
+          vacuum.log.debug(`Raw API Response (full update): ${resp.response}`)
+          vacuum.log.error(`API Error - Status: ${resp.status}, Error: ${properties.error
+            ? JSON.stringify(properties.error)
+            : 'Unknown error'}`)
+          const status = await attempt_refresh(vacuum.ayla_api, attempt)
+          if (!status && attempt === 1) {
+            return ERROR_DELAY
+          } else {
+            return await update(vacuum, property_list, attempt + 1)
+          }
+        } else {
+          _do_update(vacuum, full_update, properties)
+          await _apply_skegox_state(vacuum)
+          return 0
+        }
+      } catch (e) {
+        vacuum.log.warn('Error processing API response for properties.')
+        vacuum.log.debug(`Error Message: ${e}`)
+        vacuum.log.debug(`Raw Response: ${resp.response}`)
+        return ERROR_DELAY
+      }
+    }
+  } catch (e) {
+    vacuum.log.debug('Promise Rejected with updating properties.')
+    return ERROR_DELAY
+  }
+}
+
+// Overlay the live state from the newer SharkNinja API onto the local
+// property values, for vacuums that are live on it. Returns whether the
+// overlay happened, so callers know if the Ayla read can be skipped.
+async function _apply_skegox_state(vacuum: SharkIqVacuum): Promise<boolean> {
+  if (!vacuum.skegox || !available(vacuum.skegox, vacuum._dsn)) {
+    return false
+  }
+  try {
+    const values = await getPropertyValues(vacuum.skegox, vacuum._dsn)
+    vacuum.property_values = {
+      ...vacuum.property_values,
+      ...values,
+    }
+    const names = Object.keys(values)
+    vacuum.log.debug(`Read ${names.length} properties via the new SharkNinja API.`)
+    // The names, not just the count. Asking a reporter to look for a property
+    // in a log that only ever printed a number wasted a round trip on #41 -
+    // "I can't see any mention of a room list" could not have been anything
+    // else, because the list of names was never printed.
+    vacuum.log.debug(`New-API properties: ${names.sort().join(', ')}`)
+    vacuum.log.debug(describeRoomList(vacuum.property_values?.[Properties.ROBOT_ROOM_LIST]))
+    // Values, not just names. Which of the three area-filter generations the
+    // vacuum actually acts on can only be found by watching which one changes
+    // when a single-room clean is started from the SharkClean app (#41).
+    vacuum.log.debug(`Area filters: ${AREA_FILTER_PROPERTIES.map(name => describeAreaFilter(name, values[name])).join(' | ')}`)
+    return true
+  } catch (error) {
+    vacuum.log.debug(`New SharkNinja API state read failed (${error}), falling back to the Ayla API.`)
+    return false
+  }
+}
+
+// Update or set properties locally from update function
+function _do_update(vacuum: SharkIqVacuum, full_update, properties): void {
+  const property_names = properties.map((property) => {
+    return property.property.name
+  })
+  let settable_properties = property_names.map((property_name) => {
+    if (property_name.toUpperCase().substring(0, 3) === 'SET') {
+      return _clean_property_name(property_name)
+    }
+    return null
+  })
+  settable_properties = settable_properties.filter((el) => {
+    return el !== null
+  })
+  const readable_properties = {}
+  for (let i = 0; i < properties.length; i++) {
+    if (properties[i].property.name.toUpperCase() !== 'SET') {
+      const property_name = _clean_property_name(properties[i].property.name)
+      readable_properties[property_name] = properties[i]
+    }
+  }
+
+  if (full_update || vacuum._settable_properties === null) {
+    vacuum._settable_properties = settable_properties
+  } else {
+    const combined_settable_properties = vacuum._settable_properties.concat(settable_properties)
+    const result = combined_settable_properties.filter((item, pos) => {
+      return combined_settable_properties.indexOf(item) === pos
+    })
+    vacuum._settable_properties = result
+  }
+
+  if (full_update) {
+    vacuum.properties_full = {}
+  }
+  vacuum.properties_full = {
+    ...vacuum.properties_full,
+    ...readable_properties,
+  }
+
+  for (const [key, value] of Object.entries(readable_properties) as [string, any][]) {
+    vacuum.property_values[key] = value.property.value
+  }
+}
+
+// Set vacuum operating mode
+async function set_operating_mode(vacuum: SharkIqVacuum, mode: number): Promise<void> {
+  try {
+    const modeName = Object.keys(OperatingModes).find(k => OperatingModes[k] === mode) ?? mode
+    vacuum.log.debug(`Setting operating mode to ${modeName} (${mode}).`)
+    await set_property_value(vacuum, Properties.OPERATING_MODE, mode)
+  } catch {
+    vacuum.log.debug('Promise Rejected with setting opertating mode.')
+  }
+}
+
+// Encode room list for specifying multiple rooms
+function _encode_room_list(vacuum: SharkIqVacuum, rooms): string {
+  if (!rooms) {
+    return '*'
+  } else if (rooms.length === 0) {
+    return '*'
+  }
+
+  const room_list = _get_device_room_list(vacuum)
+
+  let header = '\x80\x01\x0B\xCA\x02'
+
+  let rooms_enc = ''
+  rooms.forEach((room) => {
+    rooms_enc += `${String.fromCharCode(room.length) + room}\n`
+  })
+  rooms_enc = rooms_enc.replace(/\n$/, '')
+
+  const footer = `\x1A${String.fromCharCode(room_list.identifier.length)}${room_list.identifier}`
+
+  const header_byte = String.fromCharCode(0 + 1 + rooms_enc.length + footer.length)
+  header += header_byte
+  header += '\n'
+
+  const latin1Buffer = transcode(Buffer.from(header + rooms_enc + footer), 'utf8', 'latin1')
+  const encoded = Buffer.from(latin1Buffer).toString('base64')
+  return encoded
+}
+
+// Get object of the device room list for starting a clean
+function _get_device_room_list(vacuum: SharkIqVacuum): { identifier: string, rooms: string[] } {
+  // Many models never report Robot_Room_List at all. This used to call .split()
+  // on undefined and throw, which aborted Matter registration entirely and left
+  // the owner with no accessories - after the cached HAP ones had already been
+  // removed.
+  const room_list = get_property_value(vacuum, Properties.ROBOT_ROOM_LIST)
+  if (typeof room_list !== 'string' || room_list === '') {
+    return { identifier: '', rooms: [] }
+  }
+  const split = room_list.split(':')
+  return {
+    identifier: split[0],
+    rooms: split.slice(1),
+  }
+}
+
+// Get device room list (will output * for all)
+function get_room_list(vacuum: SharkIqVacuum) {
+  return _get_device_room_list(vacuum).rooms
+}
+
+// Start the vacuum cleaning
+async function clean_rooms(vacuum: SharkIqVacuum, rooms): Promise<void> {
+  try {
+    // Only write an area filter for a genuine room-specific clean. For a
+    // whole-house clean (no rooms) we send START on its own, the same as the
+    // physical button and the Shark app. Writing the placeholder '*' area
+    // filter first told the vacuum to clean an empty set of areas, so it
+    // accepted START but never left the dock (#68).
+    if (rooms && rooms.length > 0) {
+      // Which generation of the area filter this vacuum listens to decides
+      // both the property AND the encoding - V3 is JSON, V2 a binary blob, so
+      // the two are not interchangeable (#41).
+      const property = chooseAreaFilterProperty(vacuum.property_values)
+      const payload = property === 'AreasToClean_V3'
+        ? encodeRoomListV3(rooms, _get_device_room_list(vacuum).identifier, vacuum.roomCleanOptions)
+        : _encode_room_list(vacuum, rooms)
+      vacuum.log.debug(`Starting a clean of ${rooms.length} room(s) via ${property}: ${payload}`)
+      await set_property_value(vacuum, property, payload)
+    } else {
+      vacuum.log.debug('Starting a whole-house clean.')
+    }
+    await set_operating_mode(vacuum, OperatingModes.START)
+  } catch {
+    vacuum.log.debug('Promise Rejected with starting clean.')
+  }
+}
+
+// Stop or cancel a vacuum cleaning
+async function cancel_clean(vacuum: SharkIqVacuum): Promise<void> {
+  try {
+    await set_operating_mode(vacuum, OperatingModes.RETURN)
+  } catch {
+    vacuum.log.debug('Promise Rejected with canceling clean.')
+  }
+}
+
+export type { SharkIqVacuum }
+export { _apply_skegox_state, _do_update, _encode_room_list, _get_device_room_list, _update_metadata, battery, cancel_clean, clean_rooms, create_shark_vacuum, docked_status, fault, find_device, get_property_value, get_room_list, is_paused, is_running, mop_plate_attached, operating_mode, OperatingModes, power_mode, PowerModes, Properties, set_operating_mode, set_property_endpoint, set_property_value, update, update_url, water_tank }
