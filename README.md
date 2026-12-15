@@ -72,7 +72,6 @@ Both test robots read live state from SharkNinja's newer API; their Ayla data wa
 ## Known limitations
 
 - **Battery level is unreliable.** The newer API's `Battery_Capacity` telemetry read 100% for an entire 50-minute clean on the test robots.
-- **Eco vs Normal is unconfirmed.** `Power_Mode` 0 and 1 are both accepted. Upstream homebridge-sharkiq says 0 is Normal; shark2mqtt says 0 is Eco. This plugin follows upstream until someone checks against the SharkClean app.
 - Newer firmware sometimes reports only its mission-start state until something changes. A clean the plugin didn't start can briefly show as docked.
 - Robots without a MARD map file or `Robot_Room_List` expose a single "Everywhere" area.
 - Identify (`Find_Device`) is accepted by the API but whether the robot plays a sound hasn't been confirmed.
