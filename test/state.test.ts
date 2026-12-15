@@ -51,6 +51,7 @@ describe('matter operational state ids', () => {
       charging: S.Charging,
       docked: S.Docked,
       emptyingDustBin: S.EmptyingDustBin,
+      cleaningMop: S.CleaningMop,
     })
   })
 })

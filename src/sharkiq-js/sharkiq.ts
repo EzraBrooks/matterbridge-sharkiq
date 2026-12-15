@@ -700,6 +700,8 @@ export const MATTER_OPERATIONAL_STATE = {
   docked: 66,
   /** Matter 1.4, for self-emptying docks. */
   emptyingDustBin: 67,
+  /** Matter 1.4, for pad-washing docks. */
+  cleaningMop: 68,
 } as const
 
 /**
@@ -802,6 +804,10 @@ export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false
         if (evacuating) {
           return MATTER_OPERATIONAL_STATE.emptyingDustBin
         }
+        // Observed for ~4.5 minutes after a mop clean
+        if ((readNumber(get_property_value(vacuum, Properties.PAD_WASH)) ?? 0) > 0) {
+          return MATTER_OPERATIONAL_STATE.cleaningMop
+        }
         // At mission start the robot reports dock activity (pad prep) and may
         // then report nothing more until the next command: with a job set, it
         // is out cleaning.
@@ -838,6 +844,7 @@ export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false
   const homeAndBack = [
     MATTER_OPERATIONAL_STATE.seekingCharger,
     MATTER_OPERATIONAL_STATE.emptyingDustBin,
+    MATTER_OPERATIONAL_STATE.cleaningMop,
     MATTER_OPERATIONAL_STATE.charging,
     MATTER_OPERATIONAL_STATE.docked,
   ] as number[]

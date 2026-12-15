@@ -91,8 +91,10 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
       { operationalStateId: 64 },
       { operationalStateId: 65 },
       { operationalStateId: 66 },
-      // EmptyingDustBin (Matter 1.4), for self-emptying docks.
+      // EmptyingDustBin and CleaningMop (Matter 1.4), for self-emptying and
+      // pad-washing docks.
       { operationalStateId: 67 },
+      { operationalStateId: 68 },
     ],
     operationalState: 66 as RvcOperationalState.OperationalState,
   })

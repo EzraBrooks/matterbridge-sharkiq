@@ -143,3 +143,42 @@ describe('mop missions (RV2930, observed 20:03-20:11)', () => {
     expect(matterCleanMode(vacuum, state.cleaning)).toBe(cleanMode)
   })
 })
+
+describe('end of a mop mission (RV2930, observed 20:24-20:33)', () => {
+  const base = {
+    ...fixture('rv2930-room-mop'),
+    AreasToClean_V3: '*',
+    Operating_Mode: 3,
+  }
+  it.each([
+    [
+      'emptying the bin',
+      { ...base, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}', evacuate: 40 },
+      MATTER_OPERATIONAL_STATE.emptyingDustBin,
+    ],
+    [
+      'washing the pad',
+      {
+        ...base,
+        Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}',
+        evacuate: 0,
+        pad_wash: 270,
+      },
+      MATTER_OPERATIONAL_STATE.cleaningMop,
+    ],
+    [
+      'docked, pad drying',
+      {
+        ...base,
+        Operating_Mode_Ex: '{"operating_mode":3,"sys_st":13}',
+        evacuate: 0,
+        pad_wash: 0,
+        pad_dry: 120,
+        Charging_Status: true,
+      },
+      MATTER_OPERATIONAL_STATE.charging,
+    ],
+  ])('%s', (_label, props, operationalState) => {
+    expect(matterRunState(vacuumWith(props))).toEqual({ operationalState, cleaning: false })
+  })
+})
