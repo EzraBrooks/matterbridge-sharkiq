@@ -1,0 +1,18 @@
+matterbridge-sharkiq
+Copyright 2026 Ezra Brooks
+
+This product is a derivative of homebridge-sharkiq
+(https://github.com/homebridge-plugins/homebridge-sharkiq),
+Copyright Bubba8291 and contributors, licensed under the Apache License,
+Version 2.0. The Shark cloud client (Auth0 login, Ayla and SharkNinja
+"skegox" API clients, property definitions and room-list encoders) is
+ported from that project and has been modified; modified files carry a
+notice stating so.
+
+The SharkNinja "skegox" API endpoints and API keys were originally
+documented by shark2mqtt (https://github.com/CamSoper/shark2mqtt),
+Copyright Cam Soper, licensed under the MIT License.
+
+Matter/Apple Home integration lessons were informed by matterbridge-roomba
+(https://github.com/Rashed97/matterbridge-roomba), licensed under the
+Apache License, Version 2.0. No code is copied from that project.
