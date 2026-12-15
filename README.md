@@ -4,7 +4,7 @@ A [Matterbridge](https://github.com/Luligu/matterbridge) plugin that exposes Sha
 
 It talks to SharkNinja's cloud. That means the older Ayla Networks service, plus SharkNinja's newer API, which recent models require. The Shark cloud client is derived from [homebridge-sharkiq](https://github.com/homebridge-plugins/homebridge-sharkiq) by Bubba8291; see [NOTICE](NOTICE).
 
-> **Status: early development.** Start, pause, resume, return to dock, suction and room cleans have been driven through the plugin on an RV2820 (whole-home and room cleans); it has not yet been paired with a Matter controller. See [Known limitations](#known-limitations).
+> **Status: early development.** Tested on two robots (see [Tested hardware](#tested-hardware)); not yet paired with a Matter controller. See [Known limitations](#known-limitations).
 
 ## Features
 
@@ -12,10 +12,11 @@ It talks to SharkNinja's cloud. That means the older Ayla Networks service, plus
 |---|---|
 | Run mode **Idle / Cleaning** | Start (whole home or selected rooms), return to dock |
 | Clean mode **Eco / Normal / Max** | Suction power |
+| Clean mode **Mop / Vacuum then Mop** | On mop-capable models; applies to the next clean (whole home or rooms). Apple Home shows Vacuum then Mop as "Vacuum & Mop". |
 | Pause / Resume / Go home | Pause, resume, return to dock |
-| Operational state | Running, Paused, Stopped, Docked, Error |
+| Operational state | Running, Paused, Seeking charger, Charging, Docked, **Emptying dust bin** (self-emptying docks), **Cleaning mop** (pad-washing docks), Error |
 | Errors | Shark error codes mapped to Matter errors (wheels or brush jammed, stuck, sensor obscured, bin missing, water tank empty, …) |
-| Service areas | Rooms from your SharkClean map, for room cleaning |
+| Service areas | Rooms from your SharkClean map, with the names you gave them, for room cleaning |
 | Battery | Percentage, charge level, charging state |
 | Identify | Plays the find-my-robot sound |
 
@@ -58,16 +59,22 @@ Tokens are stored in `~/Matterbridge/matterbridge-sharkiq/` and refresh automati
 
 Shark's cloud has no push updates, so the state in your Matter controller can be up to one poll interval behind. A poll also runs a few seconds after every command.
 
+## Tested hardware
+
+| Model | Firmware generation | Verified |
+|---|---|---|
+| RV2820VEUS (self-emptying) | Older (no `sys_st`) | Start, pause, resume, dock, suction, room clean, state |
+| RV2930XEUS (self-emptying, mop) | Newer (`sys_st`) | Start, pause, resume, dock, mop, vacuum & mop, wet room clean, mid-mission bin emptying, state |
+
+Both test robots read live state from SharkNinja's newer API; their Ayla data was months stale.
+
 ## Known limitations
 
-These are inherited from homebridge-sharkiq and will be fixed separately:
-
-- Vacuums on SharkNinja's newer API report the dock as `true`/`false`, which is not recognised, so a docked vacuum shows as Stopped.
-- The room list used to build the areas can differ from the one used when a room clean starts (older vs newer API), and areas are numbered by position, so a room clean can target the wrong room.
+- **Battery level is unreliable.** The newer API's `Battery_Capacity` telemetry read 100% for an entire 50-minute clean on the test robots.
+- Newer firmware sometimes reports only its mission-start state until something changes. A clean the plugin didn't start can briefly show as docked.
 - Matterbridge rejects a suction change while cleaning, although the vacuum applies it.
-- Room cleaning requires a vacuum that reports a room list (`Robot_Room_List`). Many models don't.
-- Identify (`Find_Device`) is accepted by the cloud, but nobody has confirmed the vacuum beeps.
-- Mop-specific cleaning modes are not exposed yet. The water tank is only reported as an error.
+- Room cleaning needs a MARD map file or `Robot_Room_List`; robots with neither have no areas.
+- Identify (`Find_Device`) is accepted by the API but whether the robot plays a sound hasn't been confirmed.
 
 ## Development
 
