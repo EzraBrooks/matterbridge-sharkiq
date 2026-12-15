@@ -12,9 +12,12 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { create_shark_vacuum, matterPowerSourceState, readVacuumBattery } from '../src/sharkiq-js/sharkiq.js'
 import { createMatterAccessory } from '../src/SharkIQMatterPlatform.js'
 
+let vacuums = 0
+
 function vacuumWith(property_values: Record<string, unknown>) {
+  vacuums += 1
   const vacuum = create_shark_vacuum({} as any, {
-    dsn: 'AC000W000000001',
+    dsn: `AC000W00000000${vacuums}`,
     key: '',
     oem_model: 'RV2800',
     product_name: 'Upstairs Shark',
@@ -68,6 +71,22 @@ describe('createMatterAccessory', () => {
     expect(await addBridgedDevice(aggregator, named)).toBe(true)
     expect(named.getAttribute(ServiceArea.Cluster, 'supportedAreas')?.map((area: ServiceArea.Area) => area.areaInfo?.locationInfo?.locationName))
       .toEqual(['Dining Room', 'Kitchen'])
+  })
+
+  it('offers the mop modes on a mop-capable model', async () => {
+    const [, aggregator] = await createServerNode(8574)
+    const mop = createMatterAccessory(vacuumWith({ CleaningParameters: '{"Wet":0,"Dry":1,"Deep":0}', Power_Mode: 0 }), false)
+    expect(await addBridgedDevice(aggregator, mop)).toBe(true)
+    expect(mop.getAttribute(RvcCleanMode.Cluster, 'supportedModes')?.map((mode: RvcCleanMode.ModeOption) => mode.label))
+      .toEqual([
+        'Eco',
+        'Normal',
+        'Max',
+        'Mop',
+        'Vacuum then Mop',
+      ])
+    await mop.invokeBehaviorCommand('rvcCleanMode', 'RvcCleanMode.changeToMode', { newMode: 4 })
+    expect(mop.getAttribute(RvcCleanMode.Cluster, 'currentMode')).toBe(4)
   })
 
   it('builds a vacuum with no room list', async () => {
