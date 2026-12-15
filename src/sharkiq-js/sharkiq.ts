@@ -9,7 +9,7 @@ import { Buffer, transcode } from 'node:buffer'
 import { safeJsonParse } from '../utils.js'
 import { attempt_refresh, get_auth_header, makeRequest } from './ayla_api.js'
 import { global_vars } from './const.js'
-import { ERROR_MESSAGES, OperatingModes, PowerModes, Properties } from './properties.js'
+import { CLEANING_MODES, ERROR_MESSAGES, OperatingModes, PowerModes, Properties, SystemStatus } from './properties.js'
 import { available, describeState, getPropertyValues, setProperty } from './skegox_api.js'
 
 // Strip text from property name
@@ -559,6 +559,122 @@ export function matterOperationalError(
     return { errorStateId: MATTER_ERROR_STATE.waterTankEmpty, errorStateDetails: 'Water tank is empty' }
   }
   return { errorStateId: MATTER_ERROR_STATE.noError }
+}
+
+/**
+ * Matter RVC operational state ids.
+ *
+ * ⚠️ Spec values, asserted against `@matter/types`' own enum in
+ * `test/state.test.ts`, for the same reason as {@link MATTER_ERROR_STATE}.
+ */
+export const MATTER_OPERATIONAL_STATE = {
+  stopped: 0,
+  running: 1,
+  paused: 2,
+  error: 3,
+  seekingCharger: 64,
+  charging: 65,
+  docked: 66,
+  /** Matter 1.4, for self-emptying docks. */
+  emptyingDustBin: 67,
+} as const
+
+/**
+ * `sys_st` on newer firmware: from `Operating_Mode_Ex` (a JSON string like
+ * `{"operating_mode":6,"sys_st":6}`), else `robot_status`. Undefined on older
+ * firmware, where `robot_status` is absent or stuck at 0.
+ */
+export function readSystemStatus(rawOperatingModeEx: unknown, rawRobotStatus: unknown): number | undefined {
+  if (typeof rawOperatingModeEx === 'string' && rawOperatingModeEx.trim().startsWith('{')) {
+    try {
+      const status = readNumber((JSON.parse(rawOperatingModeEx) as { sys_st?: unknown }).sys_st)
+      if (status !== undefined) {
+        return status
+      }
+    } catch {}
+  }
+  if (rawOperatingModeEx === undefined) {
+    return undefined
+  }
+  const status = readNumber(rawRobotStatus)
+  return status === 0
+    ? undefined
+    : status
+}
+
+/** Whether `AreasToClean_V3` holds a job (as opposed to the idle placeholder `*`). */
+export function isJobActive(rawAreasToCleanV3: unknown): boolean {
+  if (typeof rawAreasToCleanV3 !== 'string' || !rawAreasToCleanV3.trim().startsWith('{')) {
+    return false
+  }
+  try {
+    const job = JSON.parse(rawAreasToCleanV3) as { areas_to_clean?: Record<string, unknown> }
+    return job.areas_to_clean !== undefined && Object.keys(job.areas_to_clean).length > 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The vacuum's Matter operational state, and whether a clean is in progress
+ * (the Cleaning run mode).
+ *
+ * Newer firmware reports `sys_st` (see {@link SystemStatus}); its
+ * `DockedStatus`/`Charging_Status` can be hours stale, so a cleaning robot
+ * read as docked. Older firmware only has Operating_Mode, DockedStatus and
+ * Charging_Status, from which "returning" and "charging on the dock" are
+ * inferred. DockedStatus is a number on Ayla and a boolean on the newer API.
+ */
+export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false): { operationalState: number, cleaning: boolean } {
+  const evacuating = readFlag(get_property_value(vacuum, Properties.EVACUATING)) === true
+  const onDock = () => {
+    if (evacuating) {
+      return MATTER_OPERATIONAL_STATE.emptyingDustBin
+    }
+    return battery(vacuum).charging
+      ? MATTER_OPERATIONAL_STATE.charging
+      : MATTER_OPERATIONAL_STATE.docked
+  }
+  const fromSystemStatus = (): number | undefined => {
+    switch (readSystemStatus(get_property_value(vacuum, Properties.OPERATING_MODE_EX), get_property_value(vacuum, Properties.ROBOT_STATUS))) {
+      case SystemStatus.PAUSED: return MATTER_OPERATIONAL_STATE.paused
+      case SystemStatus.STOPPED_BY_ERROR: return MATTER_OPERATIONAL_STATE.stopped
+      case SystemStatus.CLEANING: return MATTER_OPERATIONAL_STATE.running
+      case SystemStatus.RETURNING: return MATTER_OPERATIONAL_STATE.seekingCharger
+      case SystemStatus.DOCKED: return onDock()
+      case SystemStatus.DOCK_ACTIVITY:
+        if (evacuating) {
+          return MATTER_OPERATIONAL_STATE.emptyingDustBin
+        }
+        // At mission start the robot reports dock activity (pad prep) and may
+        // then report nothing more until the next command: with a job set, it
+        // is out cleaning.
+        return isJobActive(get_property_value(vacuum, Properties.AREAS_TO_CLEAN_V3))
+          ? MATTER_OPERATIONAL_STATE.running
+          : MATTER_OPERATIONAL_STATE.docked
+      default: return undefined
+    }
+  }
+  const fromOlderSignals = (): number => {
+    const docked = readFlag(docked_status(vacuum))
+    if (invertDockedStatus
+      ? docked === false
+      : docked === true) {
+      return onDock()
+    }
+    const mode = readNumber(operating_mode(vacuum))
+    if (mode !== undefined && CLEANING_MODES.includes(mode)) {
+      return MATTER_OPERATIONAL_STATE.running
+    }
+    switch (mode) {
+      case OperatingModes.RETURN: return MATTER_OPERATIONAL_STATE.seekingCharger
+      case PAUSED_OPERATING_MODE: return MATTER_OPERATIONAL_STATE.paused
+      default: return MATTER_OPERATIONAL_STATE.stopped
+    }
+  }
+  const operationalState = fromSystemStatus() ?? fromOlderSignals()
+  const cleaning = operationalState === MATTER_OPERATIONAL_STATE.running || operationalState === MATTER_OPERATIONAL_STATE.paused
+  return { operationalState, cleaning }
 }
 
 export interface DeviceDct {
