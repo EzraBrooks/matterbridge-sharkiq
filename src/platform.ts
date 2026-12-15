@@ -1,4 +1,4 @@
-import type { PlatformConfig, PlatformMatterbridge } from 'matterbridge'
+import type { PlatformConfig, PlatformMatterbridge, PlatformSchema } from 'matterbridge'
 import type { AnsiLogger } from 'matterbridge/logger'
 
 import type { SharkClient, SharkVacuumRef } from './shark/client.js'
@@ -9,6 +9,7 @@ import { join } from 'node:path'
 
 import { MatterbridgeDynamicPlatform } from 'matterbridge'
 
+import { withLoginUrl, withoutLoginUrl } from './configSchema.js'
 import { buildAreas } from './pipeline/areas.js'
 import { toMatter } from './pipeline/toMatter.js'
 import { buildAuthorizeUrl, createPkce, exchangeCode, parseCallback } from './shark/auth.js'
@@ -104,6 +105,13 @@ export class SharkPlatform extends MatterbridgeDynamicPlatform {
     }
   }
 
+  private async updateSchema(edit: (schema: PlatformSchema) => PlatformSchema): Promise<void> {
+    const schema = await this.getSchema()
+    if (schema) {
+      this.setSchema(edit(schema))
+    }
+  }
+
   override async onAction(action: string, value?: string): Promise<void> {
     try {
       switch (action) {
@@ -111,8 +119,10 @@ export class SharkPlatform extends MatterbridgeDynamicPlatform {
           const pkce = createPkce()
           await writePkce(this.storageDir, pkce)
           const url = buildAuthorizeUrl(this.region, pkce)
-          this.log.notice(`Open this URL in a browser on a device WITHOUT the SharkClean app, sign in, then copy the URL of the page it redirects to (it starts with com.sharkninja.shark://):\n${url}`)
-          this.wssSendSnackbarMessage('Login URL written to the Matterbridge log', 10, 'info')
+          await this.updateSchema(schema => withLoginUrl(schema, url))
+          // The UI's log view truncates long URLs; this full copy is for stdout / docker logs.
+          this.log.notice(`Login URL generated. Reload the Matterbridge page and reopen the plugin settings to copy it from "Login URL". Full URL:\n${url}`)
+          this.wssSendSnackbarMessage('Login URL generated: reload this page and reopen the plugin settings to copy it', 10, 'info')
           return
         }
         case 'signIn': {
@@ -124,6 +134,7 @@ export class SharkPlatform extends MatterbridgeDynamicPlatform {
           await writeAuth0Tokens(this.storageDir, tokens.auth0)
           await writeAylaTokens(this.storageDir, tokens.ayla)
           await clearPkce(this.storageDir)
+          await this.updateSchema(withoutLoginUrl)
           this.log.notice('Signed in to SharkNinja. Restart Matterbridge to add your vacuums.')
           this.wssSendSnackbarMessage('Signed in to SharkNinja - restart to add vacuums', 10, 'success')
           this.wssSendRestartRequired()
@@ -131,6 +142,7 @@ export class SharkPlatform extends MatterbridgeDynamicPlatform {
         }
         case 'signOut':
           await clearAllTokens(this.storageDir)
+          await this.updateSchema(withoutLoginUrl)
           this.log.notice('Signed out of SharkNinja; stored tokens deleted.')
           this.wssSendRestartRequired()
           return

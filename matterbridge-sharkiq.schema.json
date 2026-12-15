@@ -28,7 +28,7 @@
       "default": false
     },
     "generateLoginUrl": {
-      "description": "Sign in, step 1: generate a SharkNinja login URL. It is written to the Matterbridge log.",
+      "description": "Sign in, step 1: generate a SharkNinja login URL, then reload this page and reopen these settings to copy it.",
       "type": "boolean",
       "buttonText": "Generate login URL",
       "default": false
