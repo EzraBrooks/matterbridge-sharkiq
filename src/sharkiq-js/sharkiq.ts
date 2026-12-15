@@ -706,6 +706,12 @@ function _update_metadata(vacuum: SharkIqVacuum): void {
   } else {
     vacuum.log.debug(`No model or serial number reported for ${vacuum._dsn}.`)
   }
+  // Vacuums on the newer API report the model on its own, space-padded
+  // ("RV2820VEUS      "), and no serial.
+  const model_number = get_property_value(vacuum, Properties.DEVICE_MODEL_NUMBER)
+  if (typeof model_number === 'string' && model_number.trim() !== '') {
+    vacuum._vac_model_number = model_number.trim()
+  }
   vacuum._firmware_version = get_property_value(vacuum, Properties.ROBOT_FIRMWARE_VERSION) ?? ''
 }
 

@@ -7,7 +7,7 @@ import { RoboticVacuumCleaner } from 'matterbridge/devices'
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
 import { SharkIQPlatform } from './platform.js'
-import { areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, docked_status, fault, find_device, get_room_list, is_paused, isKnownCleanMode, MATTER_CLEAN_MODES, matterOperationalError, matterPowerSourceState, mop_plate_attached, operating_mode, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
+import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, docked_status, fault, find_device, get_room_list, is_paused, isKnownCleanMode, MATTER_CLEAN_MODES, matterOperationalError, matterPowerSourceState, mop_plate_attached, operating_mode, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
 import { safeTimerMs } from './utils.js'
 
 /**
@@ -153,6 +153,14 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
 
     for (const vacuumDevice of this.vacuumDevices) {
       const uuid = vacuumDevice._dsn
+
+      // Read the live state before building the device. The vacuums were
+      // listed from the Ayla API, whose copy is months stale for vacuums that
+      // have moved to the newer SharkNinja API: building from it gave the
+      // areas a different room list from the one room cleans later used, so a
+      // room clean could start in the wrong room.
+      await update(vacuumDevice, [])
+      _update_metadata(vacuumDevice)
 
       const matterAccessory = createMatterAccessory(vacuumDevice, serverMode)
       // Matterbridge runs a handler before applying the command itself and
