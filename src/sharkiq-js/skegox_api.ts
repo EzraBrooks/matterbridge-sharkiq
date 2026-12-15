@@ -234,6 +234,10 @@ export async function setProperty(skegox_api: SkegoxApi, dsn: string, propertyNa
     },
   })
   skegox_api.log.debug(`New-API response for setting ${propertyName}: ${JSON.stringify(response)}`)
+  // The state just read is now out of date. Without this, a read within the
+  // cache's 4 seconds - such as the one shortly after every command - returned
+  // the state from before the command.
+  skegox_api.state_cache.delete(String(dsn).trim().toUpperCase())
 }
 
 // Read the vacuum's live state (telemetry plus reported shadow properties),

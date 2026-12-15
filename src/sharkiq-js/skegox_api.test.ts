@@ -226,6 +226,21 @@ describe('skegoxApi', () => {
     expect(values.DockedStatus).toBe(0)
   })
 
+  // The read shortly after a command must see the command's effect, not the
+  // cached state from before it.
+  it('reads afresh after a command instead of from the cache', async () => {
+    const fetchMock = stubFetch()
+    const api = create_skegox_api(log, writeAuth0File(dir))
+    await init(api)
+    const reads = () => fetchMock.mock.calls.filter(([url, options]) => String(url).endsWith('/devices/SND1') && (options?.method ?? 'GET') === 'GET').length
+    await getPropertyValues(api, 'DSN123')
+    await getPropertyValues(api, 'DSN123')
+    const before = reads()
+    await setProperty(api, 'dsn123', 'Operating_Mode', 3)
+    await getPropertyValues(api, 'DSN123')
+    expect(reads()).toBe(before + 1)
+  })
+
   it('describes the shadow state for a mapped vacuum', async () => {
     stubFetch()
     const api = create_skegox_api(log, writeAuth0File(dir))
