@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { RvcCleanMode } from '@matter/types/clusters/rvc-clean-mode'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { clean_rooms, cleanTypeForMode, create_shark_vacuum, matterCleanMode, MODE_TAG, MOP_CLEAN_MODE, readCleaningParameters } from '../src/sharkiq-js/sharkiq.js'
+import { clean_rooms, cleanTypeForMode, create_shark_vacuum, MATTER_OPERATIONAL_STATE, matterCleanMode, matterRunState, MODE_TAG, MOP_CLEAN_MODE, readCleaningParameters } from '../src/sharkiq-js/sharkiq.js'
 import { create_skegox_api } from '../src/sharkiq-js/skegox_api.js'
 
 const log = {
@@ -128,5 +128,18 @@ describe('clean_rooms', () => {
       floor_id: '577D3F37',
       cleantype: 'wet',
     })
+  })
+})
+
+describe('mop missions (RV2930, observed 20:03-20:11)', () => {
+  it.each([
+    ['rv2930-mopping', MOP_CLEAN_MODE.mop],
+    ['rv2930-vacuum-and-mop', MOP_CLEAN_MODE.vacuumAndMop],
+    ['rv2930-room-mop', MOP_CLEAN_MODE.mop],
+  ])('%s', (name, cleanMode) => {
+    const vacuum = vacuumWith(fixture(name))
+    const state = matterRunState(vacuum)
+    expect(state).toEqual({ operationalState: MATTER_OPERATIONAL_STATE.running, cleaning: true })
+    expect(matterCleanMode(vacuum, state.cleaning)).toBe(cleanMode)
   })
 })
