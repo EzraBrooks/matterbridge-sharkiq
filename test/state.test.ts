@@ -93,8 +93,14 @@ describe('older firmware', () => {
   it('reports the dock emptying the bin', () => {
     expect(state({
       ...fixture('rv2820-docked'),
-      Evacuating: true,
+      evacuate: 40,
     }).operationalState).toBe(S.EmptyingDustBin)
+  })
+
+  it('falls back to Evacuating where evacuate is not reported', () => {
+    const docked = fixture('rv2820-docked')
+    delete docked.evacuate
+    expect(state({ ...docked, Evacuating: true }).operationalState).toBe(S.EmptyingDustBin)
   })
 })
 
@@ -118,7 +124,7 @@ describe('newer firmware', () => {
       AreasToClean_V3: '*',
     }
     expect(state({ ...docked, Charging_Status: false })).toEqual({ operationalState: S.Docked, cleaning: false })
-    expect(state({ ...docked, Evacuating: true }).operationalState).toBe(S.EmptyingDustBin)
+    expect(state({ ...docked, evacuate: 40 }).operationalState).toBe(S.EmptyingDustBin)
   })
 })
 
@@ -130,7 +136,7 @@ describe('mid-mission trip to empty the bin (RV2930, observed 19:45-19:48)', () 
     Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}',
     Evacuating: true,
   }
-  const emptying = { ...returning, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}' }
+  const emptying = { ...returning, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}', evacuate: 40 }
 
   it('stays in the Cleaning run mode while going home to empty and emptying', () => {
     expect(state(returning)).toEqual({ operationalState: S.SeekingCharger, cleaning: true })
@@ -143,6 +149,44 @@ describe('mid-mission trip to empty the bin (RV2930, observed 19:45-19:48)', () 
 
   it('is idle once the job is cleared', () => {
     expect(state({ ...returning, AreasToClean_V3: '*' })).toEqual({ operationalState: S.SeekingCharger, cleaning: false })
+  })
+})
+
+describe('end of mission (RV2930, observed 19:55-19:57)', () => {
+  const base = {
+    ...fixture('rv2930-cleaning'),
+    AreasToClean_V3: '*',
+    Evacuating: false,
+  }
+  it.each([
+    [
+      'returning, job cleared',
+      { ...base, Operating_Mode: 3, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}' },
+      S.SeekingCharger,
+    ],
+    [
+      'emptying (Evacuating false, evacuate 40)',
+      {
+        ...base,
+        Operating_Mode: 3,
+        Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}',
+        evacuate: 40,
+      },
+      S.EmptyingDustBin,
+    ],
+    [
+      'docked and charging',
+      {
+        ...base,
+        Operating_Mode: 3,
+        Operating_Mode_Ex: '{"operating_mode":3,"sys_st":13}',
+        evacuate: 0,
+        MissionComplete: true,
+      },
+      S.Charging,
+    ],
+  ])('%s', (_label, props, operationalState) => {
+    expect(state(props)).toEqual({ operationalState, cleaning: false })
   })
 })
 
@@ -159,11 +203,12 @@ describe('vacuum-then-mop stage switch (RV2930, observed 2026-12-16 02:13-02:29 
 
   it('keeps the mission going on the way to the dock and on it', () => {
     expect(state({ ...switching, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}' })).toEqual({ operationalState: S.SeekingCharger, cleaning: true })
-    expect(state({ ...switching, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}' })).toEqual({ operationalState: S.Docked, cleaning: true })
+    expect(state({ ...switching, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}', evacuate: 40 })).toEqual({ operationalState: S.EmptyingDustBin, cleaning: true })
+    expect(state({ ...switching, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}', evacuate: 0 })).toEqual({ operationalState: S.Docked, cleaning: true })
   })
 
   it('ends after the mop stage', () => {
     expect(state({ ...ended, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}' })).toEqual({ operationalState: S.SeekingCharger, cleaning: false })
-    expect(state({ ...ended, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}' })).toEqual({ operationalState: S.Docked, cleaning: false })
+    expect(state({ ...ended, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}', evacuate: 40 })).toEqual({ operationalState: S.EmptyingDustBin, cleaning: false })
   })
 })

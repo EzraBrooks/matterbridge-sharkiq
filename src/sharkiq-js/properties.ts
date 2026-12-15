@@ -58,6 +58,8 @@ const Properties = {
   DOCKED_STATUS: 'DockedStatus',
   ERROR_CODE: 'Error_Code',
   EVACUATING: 'Evacuating',
+  /** Non-zero (observed: 40) while the dock is emptying the bin, on newer firmware. */
+  EVACUATE: 'evacuate',
   EXTENDED_ERROR_CODE: 'Extended_Error_Code',
   FIND_DEVICE: 'Find_Device',
   LOW_LIGHT_MISSION: 'LowLightMission',

@@ -603,6 +603,20 @@ export function readSystemStatus(rawOperatingModeEx: unknown, rawRobotStatus: un
 }
 
 /**
+ * Whether the dock is emptying the bin. `Evacuating` is unreliable on newer
+ * firmware: on the RV2930 it was true while *returning* to empty mid-mission,
+ * and stayed false through the end-of-mission emptying, while `evacuate` read
+ * 40 during both emptyings and 0 otherwise.
+ */
+export function isEvacuating(rawEvacuate: unknown, rawEvacuating: unknown): boolean {
+  const evacuate = readNumber(rawEvacuate)
+  if (evacuate !== undefined) {
+    return evacuate > 0
+  }
+  return readFlag(rawEvacuating) === true
+}
+
+/**
  * Whether a vacuum-then-mop clean is between its stages: the vacuum stage is
  * done and the robot is on its way to (or at) the dock before mopping.
  * `CleaningParameters` (a JSON string on mop-capable models) reads
@@ -645,7 +659,7 @@ export function isJobActive(rawAreasToCleanV3: unknown): boolean {
  * inferred. DockedStatus is a number on Ayla and a boolean on the newer API.
  */
 export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false): { operationalState: number, cleaning: boolean } {
-  const evacuating = readFlag(get_property_value(vacuum, Properties.EVACUATING)) === true
+  const evacuating = isEvacuating(get_property_value(vacuum, Properties.EVACUATE), get_property_value(vacuum, Properties.EVACUATING))
   const onDock = () => {
     if (evacuating) {
       return MATTER_OPERATIONAL_STATE.emptyingDustBin
