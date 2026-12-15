@@ -10,7 +10,7 @@ import { safeJsonParse } from '../utils.js'
 import { attempt_refresh, get_auth_header, makeRequest } from './ayla_api.js'
 import { global_vars } from './const.js'
 import { CLEANING_MODES, ERROR_MESSAGES, OperatingModes, PowerModes, Properties, SystemStatus } from './properties.js'
-import { available, describeState, getPropertyValues, setProperty } from './skegox_api.js'
+import { available, describeState, getMard, getPropertyValues, setProperty } from './skegox_api.js'
 
 // Strip text from property name
 function _clean_property_name(raw_property_name: string): string {
@@ -164,6 +164,52 @@ export function chooseAreaFilterProperty(propertyValues: Record<string, unknown>
 }
 
 /** One entry of the Matter ServiceArea cluster's `supportedAreas`. */
+/** A vacuum's rooms: the ids it uses in area filters, and the names the user gave them. */
+export interface RoomMap {
+  /** Map identifier ("floor id"). */
+  identifier: string
+  /** The robot's own room ids ("AZ_1", or the name on older maps); sent back in area filters. */
+  rooms: string[]
+  /** The names from the SharkClean app, in the same order. */
+  names: string[]
+}
+
+interface MardArea {
+  robot_room_name?: string
+  user_room_name?: string
+  area_meta_data?: string
+}
+
+/**
+ * Parse a MARD (map area definition) file: the current map's rooms with
+ * their app names. Areas whose metadata is not `UserRoom:...` (no-go zones
+ * and the like) are skipped. Undefined if it has no rooms.
+ *
+ * `Robot_Room_List` on newer firmware lists internal ids ("AZ_1") and only
+ * some rooms - the RV2930 test robot reports two of its six - so the MARD
+ * file is what the SharkClean app itself uses.
+ */
+export function parseMard(raw: unknown): RoomMap | undefined {
+  const mard = raw as { floor_id?: unknown, areas?: MardArea[] } | null
+  if (!mard || typeof mard.floor_id !== 'string' || !Array.isArray(mard.areas)) {
+    return undefined
+  }
+  const rooms = mard.areas
+    .filter(area => typeof area.area_meta_data === 'string' && area.area_meta_data.startsWith('UserRoom:'))
+    .map((area) => {
+      const id = area.robot_room_name || area.area_meta_data!.slice('UserRoom:'.length)
+      return { id, name: area.user_room_name?.trim() || id }
+    })
+    .filter(room => room.id !== '')
+  return rooms.length === 0
+    ? undefined
+    : {
+        identifier: mard.floor_id,
+        rooms: rooms.map(room => room.id),
+        names: rooms.map(room => room.name),
+      }
+}
+
 export interface MatterSupportedArea {
   areaId: number
   mapId: number | null
@@ -182,12 +228,12 @@ export interface MatterSupportedArea {
  * room. Ids start at 1 because 0 is a reserved-looking value that some
  * controllers treat as "unset".
  */
-export function buildSupportedAreas(rooms: string[]): MatterSupportedArea[] {
-  return rooms.map((locationName, index) => ({
+export function buildSupportedAreas(rooms: string[], names: string[] = rooms): MatterSupportedArea[] {
+  return rooms.map((room, index) => ({
     areaId: index + 1,
     mapId: null,
     areaInfo: {
-      locationInfo: { locationName, floorNumber: null, areaType: null },
+      locationInfo: { locationName: names[index] || room, floorNumber: null, areaType: null },
       landmarkInfo: null,
     },
   }))
@@ -218,9 +264,9 @@ export interface MatterServiceAreaCluster {
  * An empty `supportedMaps` obliges every area to carry `mapId: null`, which
  * matter.js enforces too, so the two must change together.
  */
-export function buildServiceAreaCluster(rooms: string[]): MatterServiceAreaCluster {
+export function buildServiceAreaCluster(rooms: string[], names: string[] = rooms): MatterServiceAreaCluster {
   return {
-    supportedAreas: buildSupportedAreas(rooms),
+    supportedAreas: buildSupportedAreas(rooms, names),
     supportedMaps: [],
     selectedAreas: [],
   }
@@ -762,6 +808,11 @@ interface SharkIqVacuum {
   newApiOnly: boolean
   /** Per-vacuum overrides for the V3 room-clean payload (#41) */
   roomCleanOptions: RoomCleanOptions
+  /**
+   * The rooms the vacuum's Matter areas were built from, kept so a room clean
+   * uses the same list the controller was shown. See {@link load_room_map}.
+   */
+  room_map: RoomMap | null
 }
 
 // Shark IQ vacuum entity
@@ -784,6 +835,7 @@ function create_shark_vacuum(ayla_api: AylaApi, device_dct: DeviceDct, log: Log,
   vacuum.skegox = null
   vacuum.newApiOnly = false
   vacuum.roomCleanOptions = {}
+  vacuum.room_map = null
   return vacuum
 }
 
@@ -1223,25 +1275,53 @@ function _encode_room_list(vacuum: SharkIqVacuum, rooms): string {
 }
 
 // Get object of the device room list for starting a clean
-function _get_device_room_list(vacuum: SharkIqVacuum): { identifier: string, rooms: string[] } {
+function _get_device_room_list(vacuum: SharkIqVacuum): RoomMap {
+  if (vacuum.room_map) {
+    return vacuum.room_map
+  }
   // Many models never report Robot_Room_List at all. This used to call .split()
   // on undefined and throw, which aborted Matter registration entirely and left
   // the owner with no accessories - after the cached HAP ones had already been
   // removed.
   const room_list = get_property_value(vacuum, Properties.ROBOT_ROOM_LIST)
   if (typeof room_list !== 'string' || room_list === '') {
-    return { identifier: '', rooms: [] }
+    return { identifier: '', rooms: [], names: [] }
   }
   const split = room_list.split(':')
   return {
     identifier: split[0],
     rooms: split.slice(1),
+    names: split.slice(1),
   }
 }
 
 // Get device room list (will output * for all)
 function get_room_list(vacuum: SharkIqVacuum) {
   return _get_device_room_list(vacuum).rooms
+}
+
+// Get the names the user gave the rooms, in the same order
+function get_room_names(vacuum: SharkIqVacuum) {
+  return _get_device_room_list(vacuum).names
+}
+
+/**
+ * Fix the vacuum's room list for this session: the MARD file when the newer
+ * API has one, else `Robot_Room_List`. Matter area ids are positions in this
+ * list, so room cleans must keep using it rather than re-reading a list that
+ * may since have changed.
+ */
+async function load_room_map(vacuum: SharkIqVacuum): Promise<RoomMap> {
+  vacuum.room_map = null
+  if (vacuum.skegox && available(vacuum.skegox, vacuum._dsn)) {
+    try {
+      vacuum.room_map = parseMard(await getMard(vacuum.skegox, vacuum._dsn)) ?? null
+    } catch (error) {
+      vacuum.log.debug(`No MARD room file for ${vacuum._dsn} (${error}); using Robot_Room_List.`)
+    }
+  }
+  vacuum.room_map ??= _get_device_room_list(vacuum)
+  return vacuum.room_map
 }
 
 // Start the vacuum cleaning
@@ -1281,4 +1361,4 @@ async function cancel_clean(vacuum: SharkIqVacuum): Promise<void> {
 }
 
 export type { SharkIqVacuum }
-export { _apply_skegox_state, _do_update, _encode_room_list, _get_device_room_list, _update_metadata, battery, cancel_clean, clean_rooms, create_shark_vacuum, docked_status, fault, find_device, get_property_value, get_room_list, is_paused, is_running, mop_plate_attached, operating_mode, OperatingModes, power_mode, PowerModes, Properties, set_operating_mode, set_property_endpoint, set_property_value, update, update_url, water_tank }
+export { _apply_skegox_state, _do_update, _encode_room_list, _get_device_room_list, _update_metadata, battery, cancel_clean, clean_rooms, create_shark_vacuum, docked_status, fault, find_device, get_property_value, get_room_list, get_room_names, is_paused, is_running, load_room_map, mop_plate_attached, operating_mode, OperatingModes, power_mode, PowerModes, Properties, set_operating_mode, set_property_endpoint, set_property_value, update, update_url, water_tank }

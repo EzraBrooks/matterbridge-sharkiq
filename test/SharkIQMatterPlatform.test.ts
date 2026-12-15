@@ -56,6 +56,20 @@ describe('createMatterAccessory', () => {
       .toEqual(['Kitchen', 'Living Room', 'Downstairs Toilet'])
   })
 
+  it('labels areas with the room names from the app', async () => {
+    const [, aggregator] = await createServerNode(8573)
+    const vacuum = vacuumWith({ Robot_Room_List: '577D3F37:AZ_1:AZ_3' })
+    vacuum.room_map = {
+      identifier: '577D3F37',
+      rooms: ['AZ_1', 'AZ_3'],
+      names: ['Dining Room', 'Kitchen'],
+    }
+    const named = createMatterAccessory(vacuum, false)
+    expect(await addBridgedDevice(aggregator, named)).toBe(true)
+    expect(named.getAttribute(ServiceArea.Cluster, 'supportedAreas')?.map((area: ServiceArea.Area) => area.areaInfo?.locationInfo?.locationName))
+      .toEqual(['Dining Room', 'Kitchen'])
+  })
+
   it('builds a vacuum with no room list', async () => {
     const [, aggregator] = await createServerNode(8572)
     const bare = createMatterAccessory(vacuumWith({}), false)
