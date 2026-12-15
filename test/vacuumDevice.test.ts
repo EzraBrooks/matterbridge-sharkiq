@@ -114,8 +114,12 @@ describe('sharkVacuum on a mop-capable model', () => {
         'Normal',
         'Max',
         'Mop',
-        'Vacuum & Mop',
+        'Vacuum then Mop',
       ])
+    // Apple Home only offers [Vacuum, Mop] as a selectable "Vacuum & Mop".
+    const combo = mopper.getAttribute(RvcCleanMode.Cluster, 'supportedModes')
+      ?.find((m: RvcCleanMode.ModeOption) => m.mode === MOP_CLEAN_MODE.vacuumAndMop)
+    expect(combo?.modeTags.map((t: RvcCleanMode.ModeTagStruct) => t.value).sort()).toEqual([RvcCleanMode.ModeTag.Vacuum, RvcCleanMode.ModeTag.Mop].sort())
     await mopper.invokeBehaviorCommand('rvcCleanMode', 'RvcCleanMode.changeToMode', { newMode: MOP_CLEAN_MODE.mop })
     expect(mopper.getAttribute(RvcCleanMode.Cluster, 'currentMode')).toBe(MOP_CLEAN_MODE.mop)
   })

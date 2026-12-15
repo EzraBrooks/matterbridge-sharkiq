@@ -43,6 +43,7 @@ The design is two pure pipelines. Keep it that way:
 - Never set `errorStateLabel` or `operationalStateLabel` on standard ids; matter.js rejects registration.
 - Never `triggerEvent('operationalError')`; setting the attribute emits it.
 - Every clean mode needs the Vacuum tag plus a descriptive tag, or Apple Home hides it.
+- Apple Home groups clean modes by tag set and only selects [Vacuum, Mop] as "Vacuum & Mop". Adding `VacuumThenMop` makes the entry unselectable, so the Vacuum then Mop mode uses [Vacuum, Mop] with an accurate label.
 - `batPercentRemaining` is in half-percent units (200 = 100%).
 
 ## Conventions

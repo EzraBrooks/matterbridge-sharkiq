@@ -12,7 +12,7 @@ It talks to SharkNinja's cloud. That means the older Ayla Networks service, plus
 |---|---|
 | Run mode **Idle / Cleaning** | Start (whole home or selected rooms), return to dock |
 | Clean mode **Eco / Normal / Max** | Suction power; can be changed mid-clean |
-| Clean mode **Mop / Vacuum & Mop** | On mop-capable models; applies to the next clean (whole home or rooms) |
+| Clean mode **Mop / Vacuum then Mop** | On mop-capable models; applies to the next clean (whole home or rooms). Apple Home shows Vacuum then Mop as "Vacuum & Mop". |
 | Pause / Resume / Go home | Pause, resume, return to dock |
 | Operational state | Running, Paused, Seeking charger, Charging, Docked, **Emptying dust bin** (self-emptying docks), Error |
 | Errors | Shark error codes mapped to Matter errors (wheels or brush jammed, stuck, sensor obscured, bin missing, water tank empty, …) |

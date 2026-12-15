@@ -85,10 +85,15 @@ export const MOP_CLEAN_MODES: RvcCleanMode.ModeOption[] = [
     ],
   },
   {
-    label: 'Vacuum & Mop',
+    // Shark vacuums the area first and then mops it, which Matter's
+    // VacuumThenMop tag describes exactly. Apple Home, however, groups clean
+    // modes by tag set and only offers [Vacuum, Mop] as a selectable
+    // "Vacuum & Mop"; with VacuumThenMop in the set, the entry shows but
+    // can't be chosen (same as matterbridge-roomba). So: Apple-compatible
+    // tags, and the accurate label for controllers that display labels.
+    label: 'Vacuum then Mop',
     mode: MOP_CLEAN_MODE.vacuumAndMop,
     modeTags: [
-      { value: RvcCleanMode.ModeTag.VacuumThenMop },
       { value: RvcCleanMode.ModeTag.Vacuum },
       { value: RvcCleanMode.ModeTag.Mop },
     ],

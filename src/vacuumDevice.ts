@@ -28,7 +28,7 @@ export interface SharkVacuumOptions {
   initial?: MatterState
   /** Server mode (own Matter node and QR code) rather than bridged. */
   serverMode: boolean
-  /** Mop-capable model: adds the Mop and Vacuum & Mop clean modes. */
+  /** Mop-capable model: adds the Mop and Vacuum then Mop clean modes. */
   mopCapable?: boolean
   dispatch: (command: MatterCommand) => void
 }
