@@ -7,7 +7,7 @@ import { RoboticVacuumCleaner } from 'matterbridge/devices'
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
 import { SharkIQPlatform } from './platform.js'
-import { areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, docked_status, fault, find_device, get_room_list, is_paused, isKnownCleanMode, MATTER_CLEAN_MODES, matterOperationalError, matterPowerSourceState, mop_plate_attached, operating_mode, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
+import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, fault, find_device, get_room_list, is_paused, isKnownCleanMode, MATTER_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
 import { safeTimerMs } from './utils.js'
 
 /**
@@ -85,6 +85,8 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
       { operationalStateId: 64 },
       { operationalStateId: 65 },
       { operationalStateId: 66 },
+      // EmptyingDustBin (Matter 1.4), for self-emptying docks.
+      { operationalStateId: 67 },
     ],
     operationalState: 66 as RvcOperationalState.OperationalState,
   })
@@ -153,6 +155,14 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
 
     for (const vacuumDevice of this.vacuumDevices) {
       const uuid = vacuumDevice._dsn
+
+      // Read the live state before building the device. The vacuums were
+      // listed from the Ayla API, whose copy is months stale for vacuums that
+      // have moved to the newer SharkNinja API: building from it gave the
+      // areas a different room list from the one room cleans later used, so a
+      // room clean could start in the wrong room.
+      await update(vacuumDevice, [])
+      _update_metadata(vacuumDevice)
 
       const matterAccessory = createMatterAccessory(vacuumDevice, serverMode)
       // Matterbridge runs a handler before applying the command itself and
@@ -345,31 +355,14 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
           Properties.MOP_PLATE_ATTACHED,
         ])
 
-        const mode = operating_mode(vacuumDevice)
-        const dockedStatus = docked_status(vacuumDevice)
-        const isActive = mode === OperatingModes.START || mode === OperatingModes.STOP
-        const isPaused = is_paused(vacuumDevice)
-        const isDocked = invertDockedStatus
-          ? dockedStatus !== 1
-          : dockedStatus === 1
+        const { operationalState, cleaning } = matterRunState(vacuumDevice, invertDockedStatus)
 
-        let operationalState = 66 // Docked
-        if (!isDocked) {
-          if (!isActive) {
-            operationalState = 0 // Stopped
-          } else if (isPaused) {
-            operationalState = 2 // Paused
-          } else {
-            operationalState = 1 // Running
-          }
-        }
-
-        const runMode = isActive ? 1 : 0 // 1 = Cleaning, 0 = Idle
+        const runMode = cleaning ? 1 : 0 // 1 = Cleaning, 0 = Idle
 
         // Faults and an empty water tank, as Matter's own error states (#88).
         const vacuumFault = fault(vacuumDevice)
         const waterTank = water_tank(vacuumDevice)
-        const operationalError = matterOperationalError(vacuumFault, waterTank, mode === OperatingModes.START)
+        const operationalError = matterOperationalError(vacuumFault, waterTank, operationalState === MATTER_OPERATIONAL_STATE.running)
 
         await this.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: runMode })
         // ⚠️ Order matters. matter.js forces the state to Error whenever an
