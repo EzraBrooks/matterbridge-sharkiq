@@ -227,7 +227,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
    * next poll — up to a 30 second wait, which reads as an unresponsive
    * accessory even though the vacuum obeyed within a second (#88).
    */
-  private readonly matterPollTimers = new Map<string, ReturnType<typeof setInterval>>()
+  private readonly matterPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly matterRefreshers: Map<string, () => Promise<void>> = new Map()
   // When each vacuum last received a command, by DSN
   private readonly lastCommandAt = new Map<string, number>()
@@ -237,7 +237,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
   private readonly missionsInProgress = new Set<string>()
 
   protected override shutdownPolling(): void {
-    this.matterPollTimers.forEach(timer => clearInterval(timer))
+    this.matterPollTimers.forEach(timer => clearTimeout(timer))
     this.matterPollTimers.clear()
   }
 
@@ -529,6 +529,9 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
     // 2147483647 a Node timer does not throw - it quietly becomes 1 ms, which
     // would poll the vacuum a thousand times a second.
     const dockedUpdateInterval = safeTimerMs(this.config.dockedUpdateInterval || TIMEOUTS.DEFAULT_DOCKED_UPDATE_INTERVAL)
+    // Out cleaning or on its way home, poll quickly so Home follows along;
+    // sitting on the dock, at the configured interval.
+    let active = false
     const invertDockedStatus = this.config.invertDockedStatus || false
 
     const commandSince = (time: number) => (this.lastCommandAt.get(uuid) ?? 0) >= time
@@ -567,6 +570,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
         const { operationalState, cleaning } = matterRunState(vacuumDevice, invertDockedStatus)
 
         const runMode = cleaning ? 1 : 0 // 1 = Cleaning, 0 = Idle
+        active = cleaning || !([MATTER_OPERATIONAL_STATE.charging, MATTER_OPERATIONAL_STATE.docked] as number[]).includes(operationalState)
 
         // Faults and an empty water tank, as Matter's own error states (#88).
         const vacuumFault = fault(vacuumDevice)
@@ -618,8 +622,16 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
     // Initial fetch, then periodic. The handle is kept so the timer can be
     // cleared on shutdown - it used to be discarded, so it kept firing against a
     // torn-down Matter server and held the process open.
-    void updateMatterState()
-    this.matterPollTimers.set(uuid, setInterval(() => void updateMatterState(true), dockedUpdateInterval))
+    const schedule = () => {
+      this.matterPollTimers.set(uuid, setTimeout(() => {
+        void updateMatterState(true).finally(() => {
+          if (this.matterPollTimers.has(uuid)) {
+            schedule()
+          }
+        })
+      }, active ? TIMEOUTS.ACTIVE_UPDATE_INTERVAL : dockedUpdateInterval))
+    }
+    void updateMatterState().finally(schedule)
   }
 
   /**
