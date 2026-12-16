@@ -1,0 +1,24 @@
+{
+  "_note": "Rooms from the RV2820VEUS MARD file (2026-12-14), geometry removed. Includes no-go zones.",
+  "floor_id": "29048C01",
+  "version": "1.1",
+  "areas": [
+    {
+      "robot_room_name": "Basement",
+      "user_room_name": "Basement",
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserRoom:Basement",
+      "cleaning_parameter_set": 1
+    },
+    {
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserNoGo:8223257A-C337-406C-853C-695B50C47502",
+      "cleaning_parameter_set": 1
+    },
+    {
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserNoGo:41635036-BF41-49BB-97EA-2282F2A5D5F4",
+      "cleaning_parameter_set": 1
+    }
+  ]
+}
