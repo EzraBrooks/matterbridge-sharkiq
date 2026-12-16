@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { Properties } from './properties.js'
-import { AREA_FILTER_PROPERTIES, areaIdsToRoomNames, buildServiceAreaCluster, buildSupportedAreas, chooseAreaFilterProperty, describeAreaFilter, describeRoomList, encodeRoomListV3, ROOM_CLEAN_DEFAULTS, ROOM_CLEAN_PRESETS } from './sharkiq.js'
+import { AREA_FILTER_PROPERTIES, areaIdForRoom, areaIdsToRoomNames, buildServiceAreaCluster, buildSupportedAreas, chooseAreaFilterProperty, describeAreaFilter, describeRoomList, encodeRoomListV3, ROOM_CLEAN_DEFAULTS, ROOM_CLEAN_PRESETS } from './sharkiq.js'
 
 /**
  * Room-specific cleaning (#41) depends on the vacuum publishing
@@ -168,12 +168,21 @@ const HIS_ROOMS = [
 ]
 
 describe('buildSupportedAreas', () => {
-  it('turns the room list into one area each, ids starting at 1', () => {
+  it('turns the room list into one area each, ids from the room itself', () => {
     const areas = buildSupportedAreas(HIS_ROOMS)
     expect(areas).toHaveLength(5)
-    expect(areas.map(a => a.areaId)).toEqual([1, 2, 3, 4, 5])
+    expect(areas.map(a => a.areaId)).toEqual(HIS_ROOMS.map(areaIdForRoom))
+    expect(new Set(areas.map(a => a.areaId)).size).toBe(5)
     expect(areas[0].areaInfo.locationInfo.locationName).toBe('Kitchen')
     expect(areas[4].areaInfo.locationInfo.locationName).toBe('Downstairs Toilet')
+  })
+
+  // Deleting or reordering rooms in the app must not move a saved selection
+  // onto a different room.
+  it('keeps a room\'s id when other rooms are removed or reordered', () => {
+    const before = buildSupportedAreas(HIS_ROOMS).find(a => a.areaInfo.locationInfo.locationName === 'Hallway')!.areaId
+    const after = buildSupportedAreas(['Hallway', 'Kitchen']).find(a => a.areaInfo.locationInfo.locationName === 'Hallway')!.areaId
+    expect(after).toBe(before)
   })
 
   it('never uses area id 0, which some controllers read as unset', () => {
@@ -193,9 +202,14 @@ describe('buildSupportedAreas', () => {
   })
 })
 
+const id = areaIdForRoom
+
 describe('areaIdsToRoomNames', () => {
   it('maps a selection back to the names the vacuum expects', () => {
-    expect(areaIdsToRoomNames([1, 4], HIS_ROOMS)).toEqual(['Kitchen', 'Hallway'])
+    expect(areaIdsToRoomNames([
+      id('Kitchen'),
+      id('Hallway'),
+    ], HIS_ROOMS)).toEqual(['Kitchen', 'Hallway'])
   })
 
   it('round trips through buildSupportedAreas', () => {
@@ -205,12 +219,18 @@ describe('areaIdsToRoomNames', () => {
   })
 
   it('keeps the order the controller asked for, not the map order', () => {
-    expect(areaIdsToRoomNames([4, 1], HIS_ROOMS)).toEqual(['Hallway', 'Kitchen'])
+    expect(areaIdsToRoomNames([
+      id('Hallway'),
+      id('Kitchen'),
+    ], HIS_ROOMS)).toEqual(['Hallway', 'Kitchen'])
   })
 
   it('drops ids that are not on the map rather than throwing', () => {
     // a stale selection after a map was renamed should still clean what it can
-    expect(areaIdsToRoomNames([1, 99], HIS_ROOMS)).toEqual(['Kitchen'])
+    expect(areaIdsToRoomNames([
+      id('Kitchen'),
+      99,
+    ], HIS_ROOMS)).toEqual(['Kitchen'])
   })
 
   it('returns nothing for an all-stale selection, which callers treat as whole-house', () => {
@@ -218,7 +238,11 @@ describe('areaIdsToRoomNames', () => {
   })
 
   it('ignores id 0 and negatives', () => {
-    expect(areaIdsToRoomNames([0, -1, 2], HIS_ROOMS)).toEqual(['Dining Room'])
+    expect(areaIdsToRoomNames([
+      0,
+      -1,
+      id('Dining Room'),
+    ], HIS_ROOMS)).toEqual(['Dining Room'])
   })
 
   it('handles an empty selection', () => {

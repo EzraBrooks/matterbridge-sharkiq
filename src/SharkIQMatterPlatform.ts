@@ -3,6 +3,7 @@ import type { RvcOperationalState, RvcRunMode, ServiceArea } from 'matterbridge/
 import type { SharkIqVacuum } from './sharkiq-js/sharkiq.js'
 
 import { MatterbridgeRvcCleanModeServer, MatterbridgeRvcOperationalStateServer, RoboticVacuumCleaner } from 'matterbridge/devices'
+import { CommonAreaNamespaceTag } from 'matterbridge/matter'
 import { RvcCleanMode } from 'matterbridge/matter/clusters'
 
 import { TIMEOUTS } from './constants.js'
@@ -58,6 +59,46 @@ function holds(current: unknown, value: unknown): boolean {
     return Object.entries(value).every(([key, field]) => (current as Record<string, unknown>)[key] === field)
   }
   return current === value
+}
+
+const normalize = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '')
+
+const AREA_ALIASES: Record<string, keyof typeof CommonAreaNamespaceTag> = {
+  living: 'LivingRoom',
+  dining: 'Dining',
+  diningroom: 'Dining',
+  masterbedroom: 'PrimaryBedroom',
+  masterbathroom: 'PrimaryBathroom',
+  bath: 'Bathroom',
+  wc: 'Toilet',
+  hall: 'Hallway',
+  laundry: 'LaundryRoom',
+  utility: 'UtilityRoom',
+  tvroom: 'MediaTvRoom',
+  playroom: 'PlayRoom',
+  entry: 'Entryway',
+  stairs: 'Staircase',
+}
+
+/** Area tag names, longest first so "guestbedroom" beats "bedroom". */
+const AREA_TAGS = (Object.keys(CommonAreaNamespaceTag) as Array<keyof typeof CommonAreaNamespaceTag>)
+  .filter(key => !key.startsWith('Reserved'))
+  .sort((a, b) => b.length - a.length)
+
+/**
+ * Best-effort Matter area type for a room name, so controllers can show an
+ * icon: an exact alias first, then the longest tag name contained in the
+ * room name ("Downstairs Toilet" -> Toilet). Null when nothing fits.
+ */
+export function areaTypeForRoom(room: string): number | null {
+  const name = normalize(room)
+  const alias = AREA_ALIASES[name]
+  if (alias) {
+    return CommonAreaNamespaceTag[alias].tag
+  }
+  const key = AREA_TAGS.find(tag => name.includes(normalize(tag)))
+    ?? Object.entries(AREA_ALIASES).sort(([a], [b]) => b.length - a.length).find(([alias]) => name.includes(alias))?.[1]
+  return key ? CommonAreaNamespaceTag[key].tag : null
 }
 
 /**
@@ -124,7 +165,17 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
     // speed slider - Matter users had no way to change it at all (#88).
     supportedCleanModes: cleanModes,
     currentCleanMode: power_mode(vacuumDevice) ?? 0,
-    supportedAreas: serviceArea.supportedAreas as ServiceArea.Area[],
+    // An icon for each area, from its name
+    supportedAreas: serviceArea.supportedAreas.map(area => ({
+      ...area,
+      areaInfo: {
+        ...area.areaInfo,
+        locationInfo: {
+          ...area.areaInfo.locationInfo,
+          areaType: areaTypeForRoom(area.areaInfo.locationInfo.locationName),
+        },
+      },
+    })) as ServiceArea.Area[],
     selectedAreas: serviceArea.selectedAreas,
     currentArea: null,
     supportedMaps: serviceArea.supportedMaps,
