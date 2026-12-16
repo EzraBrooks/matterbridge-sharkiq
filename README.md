@@ -11,7 +11,7 @@ It talks to SharkNinja's cloud. That means the older Ayla Networks service, plus
 | Matter | Shark |
 |---|---|
 | Run mode **Idle / Cleaning** | Start (whole home or selected rooms), return to dock |
-| Clean mode **Eco / Normal / Max** | Suction power |
+| Clean mode **Eco / Normal / Max** | Suction power; can be changed mid-clean |
 | Clean mode **Mop / Vacuum then Mop** | On mop-capable models; applies to the next clean (whole home or rooms). Apple Home shows Vacuum then Mop as "Vacuum & Mop". |
 | Pause / Resume / Go home | Pause, resume, return to dock |
 | Operational state | Running, Paused, Seeking charger, Charging, Docked, **Emptying dust bin** (self-emptying docks), **Cleaning mop** (pad-washing docks), Error |
@@ -72,7 +72,6 @@ Both test robots read live state from SharkNinja's newer API; their Ayla data wa
 
 - **Battery level is unreliable.** The newer API's `Battery_Capacity` telemetry read 100% for an entire 50-minute clean on the test robots.
 - Newer firmware sometimes reports only its mission-start state until something changes. A clean the plugin didn't start can briefly show as docked.
-- Matterbridge rejects a suction change while cleaning, although the vacuum applies it.
 - Room cleaning needs a MARD map file or `Robot_Room_List`; robots with neither have no areas.
 - Identify (`Find_Device`) is accepted by the API but whether the robot plays a sound hasn't been confirmed.
 

@@ -89,6 +89,13 @@ describe('createMatterAccessory', () => {
     expect(mop.getAttribute(RvcCleanMode.Cluster, 'currentMode')).toBe(4)
   })
 
+  it('accepts a suction change while cleaning (DirectModeChange)', async () => {
+    await device.invokeBehaviorCommand('rvcRunMode', 'RvcRunMode.changeToMode', { newMode: 1 })
+    await device.invokeBehaviorCommand('rvcCleanMode', 'RvcCleanMode.changeToMode', { newMode: 1 })
+    expect(device.getAttribute(RvcCleanMode.Cluster, 'currentMode')).toBe(1)
+    await device.invokeBehaviorCommand('rvcRunMode', 'RvcRunMode.changeToMode', { newMode: 0 })
+  })
+
   it('builds a vacuum with no room list', async () => {
     const [, aggregator] = await createServerNode(8572)
     const bare = createMatterAccessory(vacuumWith({}), false)
