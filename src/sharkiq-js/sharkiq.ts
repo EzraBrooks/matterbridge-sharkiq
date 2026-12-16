@@ -602,6 +602,25 @@ export function readSystemStatus(rawOperatingModeEx: unknown, rawRobotStatus: un
     : status
 }
 
+/**
+ * Whether a vacuum-then-mop clean is between its stages: the vacuum stage is
+ * done and the robot is on its way to (or at) the dock before mopping.
+ * `CleaningParameters` (a JSON string on mop-capable models) reads
+ * `Dry:1, Deep:1` then, and `Wet:1, Deep:1` once the mop stage has run.
+ * `Operating_Mode` can't tell the two apart: it is RETURN in both.
+ */
+export function isBetweenStages(rawCleaningParameters: unknown): boolean {
+  if (typeof rawCleaningParameters !== 'string' || !rawCleaningParameters.trim().startsWith('{')) {
+    return false
+  }
+  try {
+    const params = JSON.parse(rawCleaningParameters) as Record<string, unknown>
+    return readFlag(params.Deep) === true && readFlag(params.Dry) === true && readFlag(params.Wet) !== true
+  } catch {
+    return false
+  }
+}
+
 /** Whether `AreasToClean_V3` holds a job (as opposed to the idle placeholder `*`). */
 export function isJobActive(rawAreasToCleanV3: unknown): boolean {
   if (typeof rawAreasToCleanV3 !== 'string' || !rawAreasToCleanV3.trim().startsWith('{')) {
@@ -673,7 +692,21 @@ export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false
     }
   }
   const operationalState = fromSystemStatus() ?? fromOlderSignals()
-  const cleaning = operationalState === MATTER_OPERATIONAL_STATE.running || operationalState === MATTER_OPERATIONAL_STATE.paused
+  // A trip home to empty the bin or recharge before resuming is still part
+  // of the mission: the job is still set, the robot says it will resume, or
+  // a vacuum-then-mop clean is between its stages.
+  const midMission = isJobActive(get_property_value(vacuum, Properties.AREAS_TO_CLEAN_V3))
+    || readFlag(get_property_value(vacuum, Properties.RECHARGING_TO_RESUME)) === true
+    || isBetweenStages(get_property_value(vacuum, Properties.CLEANING_PARAMETERS))
+  const homeAndBack = [
+    MATTER_OPERATIONAL_STATE.seekingCharger,
+    MATTER_OPERATIONAL_STATE.emptyingDustBin,
+    MATTER_OPERATIONAL_STATE.charging,
+    MATTER_OPERATIONAL_STATE.docked,
+  ] as number[]
+  const cleaning = operationalState === MATTER_OPERATIONAL_STATE.running
+    || operationalState === MATTER_OPERATIONAL_STATE.paused
+    || (midMission && homeAndBack.includes(operationalState))
   return { operationalState, cleaning }
 }
 

@@ -121,3 +121,49 @@ describe('newer firmware', () => {
     expect(state({ ...docked, Evacuating: true }).operationalState).toBe(S.EmptyingDustBin)
   })
 })
+
+describe('mid-mission trip to empty the bin (RV2930, observed 19:45-19:48)', () => {
+  const cleaning = fixture('rv2930-cleaning')
+  const returning = {
+    ...cleaning,
+    Operating_Mode: 3,
+    Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}',
+    Evacuating: true,
+  }
+  const emptying = { ...returning, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}' }
+
+  it('stays in the Cleaning run mode while going home to empty and emptying', () => {
+    expect(state(returning)).toEqual({ operationalState: S.SeekingCharger, cleaning: true })
+    expect(state(emptying)).toEqual({ operationalState: S.EmptyingDustBin, cleaning: true })
+  })
+
+  it('stays Cleaning while returning to recharge and resume', () => {
+    expect(state({ ...returning, AreasToClean_V3: '*', RechargingToResume: true }).cleaning).toBe(true)
+  })
+
+  it('is idle once the job is cleared', () => {
+    expect(state({ ...returning, AreasToClean_V3: '*' })).toEqual({ operationalState: S.SeekingCharger, cleaning: false })
+  })
+})
+
+describe('vacuum-then-mop stage switch (RV2930, observed 2026-12-16 02:13-02:29 UTC)', () => {
+  // A whole-home clean sets no AreasToClean_V3 job. Treating the stop
+  // between stages as the end sent Apple Home "finished", then "cleaning".
+  const switching = {
+    ...fixture('rv2930-cleaning'),
+    Operating_Mode: 3,
+    AreasToClean_V3: '*',
+    CleaningParameters: '{"Wet":0,"Dry":1,"Deep":1,"CleanStage":2}',
+  }
+  const ended = { ...switching, CleaningParameters: '{"Wet":1,"Dry":0,"Deep":1,"CleanStage":2}' }
+
+  it('keeps the mission going on the way to the dock and on it', () => {
+    expect(state({ ...switching, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}' })).toEqual({ operationalState: S.SeekingCharger, cleaning: true })
+    expect(state({ ...switching, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}' })).toEqual({ operationalState: S.Docked, cleaning: true })
+  })
+
+  it('ends after the mop stage', () => {
+    expect(state({ ...ended, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":7}' })).toEqual({ operationalState: S.SeekingCharger, cleaning: false })
+    expect(state({ ...ended, Operating_Mode_Ex: '{"operating_mode":3,"sys_st":32}' })).toEqual({ operationalState: S.Docked, cleaning: false })
+  })
+})
