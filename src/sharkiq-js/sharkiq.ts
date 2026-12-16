@@ -381,6 +381,7 @@ export const MODE_TAG = {
   lowEnergy: 4, // ModeBase.ModeTag.LowEnergy
   max: 7, // ModeBase.ModeTag.Max
   vacuum: 16385, // RvcCleanMode.ModeTag.Vacuum
+  mop: 16386, // RvcCleanMode.ModeTag.Mop
 } as const
 
 /**
@@ -431,6 +432,82 @@ export const MATTER_CLEAN_MODES = [
 /** Whether a mode number a controller sent is one this vacuum actually has. */
 export function isKnownCleanMode(mode: number): boolean {
   return MATTER_CLEAN_MODES.some(m => m.mode === mode)
+}
+
+/**
+ * Extra clean modes on mop-capable models. They have no vacuum setting of
+ * their own: selecting one writes nothing, and it applies when the next
+ * clean starts (see {@link clean_rooms}).
+ */
+export const MOP_CLEAN_MODE = { mop: 3, vacuumAndMop: 4 } as const
+
+export const MATTER_MOP_CLEAN_MODES = [
+  {
+    label: 'Mop',
+    mode: MOP_CLEAN_MODE.mop,
+    modeTags: [
+      { value: MODE_TAG.mop },
+    ],
+  },
+  {
+    // Shark vacuums the area first and then mops it, which Matter's
+    // VacuumThenMop tag describes exactly. Apple Home, however, groups clean
+    // modes by tag set and only offers [Vacuum, Mop] as a selectable
+    // "Vacuum & Mop"; with VacuumThenMop in the set, the entry shows but
+    // can't be chosen (same as matterbridge-roomba). So: Apple-compatible
+    // tags, and the accurate label for controllers that display labels.
+    label: 'Vacuum then Mop',
+    mode: MOP_CLEAN_MODE.vacuumAndMop,
+    modeTags: [
+      { value: MODE_TAG.vacuum },
+      { value: MODE_TAG.mop },
+    ],
+  },
+] as const
+
+export function isMopCleanMode(mode: number | undefined): boolean {
+  return MATTER_MOP_CLEAN_MODES.some(m => m.mode === mode)
+}
+
+/** What a clean does: `wet` mops, `deep` vacuums then mops. The values are Shark's own. */
+export type CleanType = 'dry' | 'wet' | 'deep'
+
+/** The kind of clean a Matter clean mode asks for. */
+export function cleanTypeForMode(mode: number | undefined): CleanType {
+  switch (mode) {
+    case MOP_CLEAN_MODE.mop: return 'wet'
+    case MOP_CLEAN_MODE.vacuumAndMop: return 'deep'
+    default: return 'dry'
+  }
+}
+
+/**
+ * Mop-capable models report `CleaningParameters` as a JSON string such as
+ * `{"Wet":0,"Dry":1,"Deep":0,"CleanStage":1}`; vacuum-only models report an
+ * empty string. "Deep" is the app's vacuum-then-mop.
+ */
+export function readCleaningParameters(raw: unknown): { mopCapable: boolean, cleanType?: CleanType } {
+  if (typeof raw !== 'string' || !raw.trim().startsWith('{')) {
+    return { mopCapable: false }
+  }
+  try {
+    const params = JSON.parse(raw) as Record<string, unknown>
+    const cleanType: CleanType | undefined = readFlag(params.Deep)
+      ? 'deep'
+      : readFlag(params.Wet)
+        ? 'wet'
+        : readFlag(params.Dry)
+          ? 'dry'
+          : undefined
+    return {
+      mopCapable: true,
+      ...(cleanType
+        ? { cleanType }
+        : {}),
+    }
+  } catch {
+    return { mopCapable: false }
+  }
 }
 
 /**
@@ -623,6 +700,8 @@ export const MATTER_OPERATIONAL_STATE = {
   docked: 66,
   /** Matter 1.4, for self-emptying docks. */
   emptyingDustBin: 67,
+  /** Matter 1.4, for pad-washing docks. */
+  cleaningMop: 68,
 } as const
 
 /**
@@ -725,6 +804,10 @@ export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false
         if (evacuating) {
           return MATTER_OPERATIONAL_STATE.emptyingDustBin
         }
+        // Observed for ~4.5 minutes after a mop clean
+        if ((readNumber(get_property_value(vacuum, Properties.PAD_WASH)) ?? 0) > 0) {
+          return MATTER_OPERATIONAL_STATE.cleaningMop
+        }
         // At mission start the robot reports dock activity (pad prep) and may
         // then report nothing more until the next command: with a job set, it
         // is out cleaning.
@@ -761,6 +844,7 @@ export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false
   const homeAndBack = [
     MATTER_OPERATIONAL_STATE.seekingCharger,
     MATTER_OPERATIONAL_STATE.emptyingDustBin,
+    MATTER_OPERATIONAL_STATE.cleaningMop,
     MATTER_OPERATIONAL_STATE.charging,
     MATTER_OPERATIONAL_STATE.docked,
   ] as number[]
@@ -768,6 +852,31 @@ export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false
     || operationalState === MATTER_OPERATIONAL_STATE.paused
     || (midMission && homeAndBack.includes(operationalState))
   return { operationalState, cleaning }
+}
+
+/**
+ * The clean mode to report. On mop-capable models the mop modes are a choice
+ * for the *next* clean, so while idle nothing is reported and the
+ * controller's selection stands; during a clean the vacuum's own
+ * CleaningParameters say which kind it is doing.
+ */
+export function matterCleanMode(vacuum: SharkIqVacuum, cleaning: boolean): number | undefined {
+  const power = power_mode(vacuum)
+  const suction = isKnownCleanMode(power)
+    ? power
+    : undefined
+  const { mopCapable, cleanType } = readCleaningParameters(get_property_value(vacuum, Properties.CLEANING_PARAMETERS))
+  if (!mopCapable) {
+    return suction
+  }
+  if (!cleaning) {
+    return undefined
+  }
+  switch (cleanType) {
+    case 'wet': return MOP_CLEAN_MODE.mop
+    case 'deep': return MOP_CLEAN_MODE.vacuumAndMop
+    default: return suction
+  }
 }
 
 export interface DeviceDct {
@@ -1324,8 +1433,15 @@ async function load_room_map(vacuum: SharkIqVacuum): Promise<RoomMap> {
   return vacuum.room_map
 }
 
+// Whole-home cleans start with the operating mode for the kind of clean
+const WHOLE_HOME_MODE = {
+  dry: OperatingModes.START,
+  wet: OperatingModes.MOP,
+  deep: OperatingModes.VACUUM_AND_MOP,
+}
+
 // Start the vacuum cleaning
-async function clean_rooms(vacuum: SharkIqVacuum, rooms): Promise<void> {
+async function clean_rooms(vacuum: SharkIqVacuum, rooms, cleanType: CleanType = 'dry'): Promise<void> {
   try {
     // Only write an area filter for a genuine room-specific clean. For a
     // whole-house clean (no rooms) we send START on its own, the same as the
@@ -1338,12 +1454,20 @@ async function clean_rooms(vacuum: SharkIqVacuum, rooms): Promise<void> {
       // the two are not interchangeable (#41).
       const property = chooseAreaFilterProperty(vacuum.property_values)
       const payload = property === 'AreasToClean_V3'
-        ? encodeRoomListV3(rooms, _get_device_room_list(vacuum).identifier, vacuum.roomCleanOptions)
+        ? encodeRoomListV3(rooms, _get_device_room_list(vacuum).identifier, { ...vacuum.roomCleanOptions, cleanType })
         : _encode_room_list(vacuum, rooms)
       vacuum.log.debug(`Starting a clean of ${rooms.length} room(s) via ${property}: ${payload}`)
       await set_property_value(vacuum, property, payload)
+      // A V3 area filter starts the clean by itself (verified on an RV2820,
+      // and what shark2mqtt does); START after it could override a wet clean
+      // type. The older V2 filter needs START.
+      if (property === 'AreasToClean_V3') {
+        return
+      }
     } else {
-      vacuum.log.debug('Starting a whole-house clean.')
+      vacuum.log.debug(`Starting a whole-house ${cleanType} clean.`)
+      await set_operating_mode(vacuum, WHOLE_HOME_MODE[cleanType])
+      return
     }
     await set_operating_mode(vacuum, OperatingModes.START)
   } catch {
