@@ -7,7 +7,7 @@ import { RoboticVacuumCleaner } from 'matterbridge/devices'
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
 import { SharkIQPlatform } from './platform.js'
-import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, cleanTypeForMode, fault, find_device, get_property_value, get_room_list, get_room_names, is_paused, isKnownCleanMode, isMopCleanMode, load_room_map, MATTER_CLEAN_MODES, MATTER_MOP_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterCleanMode, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, readCleaningParameters, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
+import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, cleanTypeForMode, fault, find_device, get_property_value, get_room_list, get_room_names, is_paused, isKnownCleanMode, isMopCleanMode, load_room_map, MATTER_CLEAN_MODES, MATTER_MOP_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterCleanMode, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, operating_mode, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, readCleaningParameters, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
 import { safeTimerMs } from './utils.js'
 
 /**
@@ -18,6 +18,35 @@ import { safeTimerMs } from './utils.js'
  * old state. The periodic poll still runs regardless.
  */
 const COMMAND_SETTLE_DELAY = 3000
+
+/**
+ * How long after a command the periodic poll stays out of the way. A poll
+ * landing before the cloud has taken the command read the old state and
+ * undid the change Matterbridge had already shown - a start flashed back to
+ * idle, a return to the dock back to running - until the next read. The
+ * refresh after {@link COMMAND_SETTLE_DELAY} reports the outcome instead.
+ */
+const COMMAND_QUIET_PERIOD = COMMAND_SETTLE_DELAY + 2000
+
+/**
+ * The commands that change the vacuum's Operating_Mode. After one, the state
+ * Matterbridge showed straight away is kept until the vacuum reports a
+ * different Operating_Mode, for at most {@link COMMAND_HOLD_LIMIT}. The RV2930
+ * reported its old Operating_Mode for ~10 s after a start, so a read after
+ * 3 s showed it docked and idle between two "running" states.
+ */
+const MODE_COMMANDS = new Set([
+  'rvcRunMode.changeToMode',
+  'rvcOperationalState.pause',
+  'rvcOperationalState.resume',
+  'rvcOperationalState.goHome',
+])
+const COMMAND_HOLD_LIMIT = 20000
+
+/** Whether the vacuum has yet to take a mode command sent at `pending.at`. */
+export function awaitingModeChange(pending: { at: number, modeBefore: unknown } | undefined, mode: unknown, now: number): boolean {
+  return pending !== undefined && now - pending.at < COMMAND_HOLD_LIMIT && mode === pending.modeBefore
+}
 
 /**
  * Whether an attribute already holds a value. Structs (operationalError) are
@@ -127,6 +156,10 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
    */
   private readonly matterPollTimers = new Map<string, ReturnType<typeof setInterval>>()
   private readonly matterRefreshers: Map<string, () => Promise<void>> = new Map()
+  // When each vacuum last received a command, by DSN
+  private readonly lastCommandAt = new Map<string, number>()
+  // Operating_Mode when a mode command arrived, until the vacuum reports another, by DSN
+  private readonly pendingModeChange = new Map<string, { at: number, modeBefore: unknown }>()
 
   protected override shutdownPolling(): void {
     this.matterPollTimers.forEach(timer => clearInterval(timer))
@@ -182,6 +215,13 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
       for (const [cluster, commands] of Object.entries(this._buildMatterHandlers(uuid, vacuumDevice))) {
         for (const [command, handler] of Object.entries(commands)) {
           matterAccessory.addCommandHandler(`${cluster[0].toUpperCase()}${cluster.slice(1)}.${command}` as any, ({ request }) => {
+            this.lastCommandAt.set(uuid, Date.now())
+            if (MODE_COMMANDS.has(`${cluster}.${command}`)) {
+              this.pendingModeChange.set(uuid, {
+                at: Date.now(),
+                modeBefore: operating_mode(vacuumDevice),
+              })
+            }
             void handler(request ?? {})
           })
         }
@@ -359,7 +399,12 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
     const dockedUpdateInterval = safeTimerMs(this.config.dockedUpdateInterval || TIMEOUTS.DEFAULT_DOCKED_UPDATE_INTERVAL)
     const invertDockedStatus = this.config.invertDockedStatus || false
 
-    const updateMatterState = async () => {
+    const commandSince = (time: number) => (this.lastCommandAt.get(uuid) ?? 0) >= time
+    const updateMatterState = async (periodic = false) => {
+      const startedAt = Date.now()
+      if (periodic && commandSince(startedAt - COMMAND_QUIET_PERIOD)) {
+        return
+      }
       try {
         await update(vacuumDevice, [
           Properties.DOCKED_STATUS,
@@ -376,6 +421,17 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
           Properties.MOP_PLATE_ATTACHED,
         ])
 
+        // A command arrived while this poll was in flight: what it read
+        // predates the command, and the refresh after the command will report.
+        if (periodic && commandSince(startedAt)) {
+          return
+        }
+        // The vacuum has not taken the last mode command yet: keep showing
+        // what Matterbridge showed for it.
+        if (awaitingModeChange(this.pendingModeChange.get(uuid), operating_mode(vacuumDevice), Date.now())) {
+          return
+        }
+        this.pendingModeChange.delete(uuid)
         const { operationalState, cleaning } = matterRunState(vacuumDevice, invertDockedStatus)
 
         const runMode = cleaning ? 1 : 0 // 1 = Cleaning, 0 = Idle
@@ -435,7 +491,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
     // cleared on shutdown - it used to be discarded, so it kept firing against a
     // torn-down Matter server and held the process open.
     void updateMatterState()
-    this.matterPollTimers.set(uuid, setInterval(() => void updateMatterState(), dockedUpdateInterval))
+    this.matterPollTimers.set(uuid, setInterval(() => void updateMatterState(true), dockedUpdateInterval))
   }
 
   /**
@@ -454,6 +510,11 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
     setTimeout(() => {
       void refresh().catch(() => {
         // The periodic poll is the backstop, so a failed nudge is not worth a log line.
+      }).finally(() => {
+        // Still waiting for the vacuum to take the command: look again soon.
+        if (this.pendingModeChange.has(uuid)) {
+          this._refreshMatterStateAfterCommand(uuid)
+        }
       })
     }, COMMAND_SETTLE_DELAY)
   }
