@@ -2,7 +2,7 @@ import type { RvcCleanMode, RvcOperationalState, RvcRunMode, ServiceArea } from 
 
 import type { SharkIqVacuum } from './sharkiq-js/sharkiq.js'
 
-import { RoboticVacuumCleaner } from 'matterbridge/devices'
+import { MatterbridgeRvcOperationalStateServer, RoboticVacuumCleaner } from 'matterbridge/devices'
 
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
@@ -160,6 +160,8 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
   private readonly lastCommandAt = new Map<string, number>()
   // Operating_Mode when a mode command arrived, until the vacuum reports another, by DSN
   private readonly pendingModeChange = new Map<string, { at: number, modeBefore: unknown }>()
+  // Vacuums a poll has seen cleaning, whose mission has not ended yet
+  private readonly missionsInProgress = new Set<string>()
 
   protected override shutdownPolling(): void {
     this.matterPollTimers.forEach(timer => clearInterval(timer))
@@ -389,6 +391,42 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
   }
 
   /**
+   * "Cleaning finished": the operationCompletion event, which Apple Home (iOS
+   * 18.4+) turns into a notification.
+   *
+   * Matterbridge begins an operation when a controller starts a clean, and
+   * completes it - emitting the event - when a controller sets the Idle run
+   * mode. Every other way a clean starts or ends (the SharkClean app, a
+   * schedule, the robot's button, the robot finishing) is only visible to
+   * polling, so the same two methods are called from here: an operation
+   * already begun is not restarted, and one already completed emits nothing,
+   * so the notification never comes twice.
+   *
+   * A clean ends once the robot is back on the dock (or stopped) with the
+   * mission over. Trips home mid-mission to empty the bin or recharge, and
+   * the pad wash after a mop, keep the Cleaning run mode and end nothing. Only
+   * a clean a poll has actually seen counts, so a poll that lands before the
+   * cloud has taken a start command cannot end it.
+   */
+  private async trackMission(uuid: string, vacuumDevice: SharkIqVacuum, operationalState: number, cleaning: boolean): Promise<void> {
+    const matterAccessory = this.matterAccessories.get(uuid)
+    if (!matterAccessory) {
+      return
+    }
+    if (cleaning) {
+      this.missionsInProgress.add(uuid)
+      await matterAccessory.act(agent => agent.get(MatterbridgeRvcOperationalStateServer).beginOperation())
+      return
+    }
+    const ended = [MATTER_OPERATIONAL_STATE.docked, MATTER_OPERATIONAL_STATE.charging, MATTER_OPERATIONAL_STATE.stopped] as number[]
+    if (this.missionsInProgress.has(uuid) && ended.includes(operationalState)) {
+      this.missionsInProgress.delete(uuid)
+      this.log.info(`${vacuumDevice._name}: clean finished.`)
+      await matterAccessory.act(agent => agent.get(MatterbridgeRvcOperationalStateServer).completeOperation())
+    }
+  }
+
+  /**
    * Start a periodic polling loop that fetches live vacuum state from the Shark
    * cloud and pushes updates into Matter cluster attributes.
    */
@@ -458,6 +496,8 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
         if (cleanMode !== undefined) {
           await this.updateAccessoryState(uuid, 'rvcCleanMode', { currentMode: cleanMode })
         }
+
+        await this.trackMission(uuid, vacuumDevice, operationalState, cleaning)
 
         if (vacuumFault) {
           this.log.warn(`${vacuumDevice._name}: ${vacuumFault.message}${vacuumFault.extendedCode
