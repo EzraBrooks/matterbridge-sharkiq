@@ -7,7 +7,7 @@ import { RoboticVacuumCleaner } from 'matterbridge/devices'
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
 import { SharkIQPlatform } from './platform.js'
-import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, fault, find_device, get_room_list, get_room_names, is_paused, isKnownCleanMode, load_room_map, MATTER_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
+import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, cleanTypeForMode, fault, find_device, get_property_value, get_room_list, get_room_names, is_paused, isKnownCleanMode, isMopCleanMode, load_room_map, MATTER_CLEAN_MODES, MATTER_MOP_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterCleanMode, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, readCleaningParameters, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
 import { safeTimerMs } from './utils.js'
 
 /**
@@ -62,7 +62,13 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
     currentRunMode: 0,
     // Suction level. Previously only reachable on HAP, where it is a fan
     // speed slider - Matter users had no way to change it at all (#88).
-    supportedCleanModes: MATTER_CLEAN_MODES.map(mode => ({
+    // Mop-capable models also get the Mop and Vacuum then Mop modes.
+    supportedCleanModes: [
+      ...MATTER_CLEAN_MODES,
+      ...(readCleaningParameters(get_property_value(vacuumDevice, Properties.CLEANING_PARAMETERS)).mopCapable
+        ? MATTER_MOP_CLEAN_MODES
+        : []),
+    ].map(mode => ({
       ...mode,
       modeTags: [...mode.modeTags],
     })) as RvcCleanMode.ModeOption[],
@@ -85,8 +91,10 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
       { operationalStateId: 64 },
       { operationalStateId: 65 },
       { operationalStateId: 66 },
-      // EmptyingDustBin (Matter 1.4), for self-emptying docks.
+      // EmptyingDustBin and CleaningMop (Matter 1.4), for self-emptying and
+      // pad-washing docks.
       { operationalStateId: 67 },
+      { operationalStateId: 68 },
     ],
     operationalState: 66 as RvcOperationalState.OperationalState,
   })
@@ -222,10 +230,13 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
       if (rooms.length > 0) {
         this.log.info(`Matter asked for a clean of: ${rooms.join(', ')}`)
       }
+      // The clean mode the controller has selected decides whether this clean
+      // vacuums, mops, or does both.
+      const cleanType = cleanTypeForMode(this.matterAccessories.get(uuid)?.getAttribute('rvcCleanMode', 'currentMode'))
       // An empty list means a whole-house clean. It must stay empty rather than
       // becoming an empty area filter - that is what stopped the vacuum leaving
       // the dock in #68.
-      return clean_rooms(vacuumDevice, rooms)
+      return clean_rooms(vacuumDevice, rooms, cleanType)
         .then(commandSent)
         .catch(createPromiseRejectionHandler(this.log, 'Matter start cleaning'))
     }
@@ -245,6 +256,12 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
       },
       rvcCleanMode: {
         changeToMode: async ({ newMode }: { newMode: number }) => {
+          if (isMopCleanMode(newMode)) {
+            // Nothing to write: the vacuum has no mop setting of its own.
+            const label = MATTER_MOP_CLEAN_MODES.find(m => m.mode === newMode)?.label
+            this.log.info(`Matter chose ${label} for the next clean.`)
+            return
+          }
           if (!isKnownCleanMode(newMode)) {
             this.log.warn(`Matter asked for clean mode ${newMode}, which this vacuum does not have - ignoring.`)
             return
@@ -381,8 +398,8 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
         // rather than only what we last told it (#88).
         const vacuumBattery = battery(vacuumDevice)
         await this.updateAccessoryState(uuid, 'powerSource', matterPowerSourceState(vacuumBattery))
-        const cleanMode = power_mode(vacuumDevice)
-        if (isKnownCleanMode(cleanMode)) {
+        const cleanMode = matterCleanMode(vacuumDevice, cleaning)
+        if (cleanMode !== undefined) {
           await this.updateAccessoryState(uuid, 'rvcCleanMode', { currentMode: cleanMode })
         }
 

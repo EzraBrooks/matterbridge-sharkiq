@@ -60,6 +60,8 @@ const Properties = {
   EVACUATING: 'Evacuating',
   /** Non-zero (observed: 40) while the dock is emptying the bin, on newer firmware. */
   EVACUATE: 'evacuate',
+  /** Non-zero (observed: 270, a countdown in seconds) while the dock washes the mop pad. */
+  PAD_WASH: 'pad_wash',
   EXTENDED_ERROR_CODE: 'Extended_Error_Code',
   FIND_DEVICE: 'Find_Device',
   LOW_LIGHT_MISSION: 'LowLightMission',
