@@ -9,7 +9,7 @@ import { RvcCleanMode } from 'matterbridge/matter/clusters'
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
 import { SharkIQPlatform } from './platform.js'
-import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, cleanTypeForMode, fault, find_device, get_property_value, get_room_list, get_room_names, is_paused, isKnownCleanMode, isMopCleanMode, load_room_map, MATTER_CLEAN_MODES, MATTER_MOP_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterCleanMode, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, operating_mode, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, readCleaningParameters, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
+import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, cleanTypeForMode, fault, find_device, get_property_value, get_room_list, get_room_names, is_paused, isKnownCleanMode, isMopCleanMode, load_room_map, MATTER_CLEAN_MODES, MATTER_ERROR_STATE, MATTER_MOP_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterCleanMode, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, operating_mode, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, readCleaningParameters, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
 import { safeTimerMs } from './utils.js'
 
 /**
@@ -500,6 +500,27 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
   }
 
   /**
+   * Write the operational state and error.
+   *
+   * ⚠️ Order matters. matter.js forces the state to Error whenever an error is
+   * set, and clears the error whenever the state moves away from Error.
+   * Setting the state first and the error second lets a real fault take
+   * precedence over "Docked", and lets a cleared fault fall back to the true
+   * state.
+   *
+   * ⚠️ While a fault lasts, the state is left alone. Writing it every poll
+   * cleared the error, which the next write set again: on a mop running dry
+   * the state flipped between Error and Running every poll, and Apple Home
+   * announced each return to Running as the clean starting.
+   */
+  private async updateOperationalState(uuid: string, operationalState: number, operationalError: { errorStateId: number, errorStateDetails?: string }): Promise<void> {
+    if (operationalError.errorStateId === MATTER_ERROR_STATE.noError) {
+      await this.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState })
+    }
+    await this.updateAccessoryState(uuid, 'rvcOperationalState', { operationalError })
+  }
+
+  /**
    * Start a periodic polling loop that fetches live vacuum state from the Shark
    * cloud and pushes updates into Matter cluster attributes.
    */
@@ -553,13 +574,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
         const operationalError = matterOperationalError(vacuumFault, waterTank, operationalState === MATTER_OPERATIONAL_STATE.running)
 
         await this.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: runMode })
-        // ⚠️ Order matters. matter.js forces the state to Error whenever an
-        // error is set, and clears the error whenever the state moves away
-        // from Error. Setting the state first and the error second lets a real
-        // fault take precedence over "Docked", and lets a cleared fault fall
-        // back to the true state.
-        await this.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState })
-        await this.updateAccessoryState(uuid, 'rvcOperationalState', { operationalError })
+        await this.updateOperationalState(uuid, operationalState, operationalError)
 
         // Battery and suction level, so Home reflects what the vacuum reports
         // rather than only what we last told it (#88).

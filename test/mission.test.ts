@@ -96,3 +96,34 @@ describe('cleaning finished', () => {
     expect(completions).toHaveLength(1)
   })
 })
+
+describe('a lasting fault', () => {
+  const tankEmpty = { errorStateId: 68, errorStateDetails: 'Water tank is empty' }
+  const noError = { errorStateId: 0 }
+  const push = (operationalState: number, operationalError: { errorStateId: number }) => (platform as any).updateOperationalState(vacuum._dsn, operationalState, operationalError)
+  const opState = () => device.getAttribute('rvcOperationalState', 'operationalState')
+
+  it('stays in Error across polls instead of flipping back to Running', async () => {
+    await push(S.running, noError)
+    // Every change a controller is told about
+    const seen: number[] = []
+    const changed = (value: number) => {
+      seen.push(value)
+    }
+    ;(device as any).events.rvcOperationalState.operationalState$Changed.on(changed)
+    for (let i = 0; i < 3; i++) {
+      await push(S.running, tankEmpty)
+    }
+    ;(device as any).events.rvcOperationalState.operationalState$Changed.off(changed)
+    expect(seen).toEqual([S.error])
+    expect(opState()).toBe(S.error)
+    expect(device.getAttribute('rvcOperationalState', 'operationalError').errorStateId).toBe(68)
+  })
+
+  it('falls back to the true state once the fault clears', async () => {
+    await push(S.running, tankEmpty)
+    await push(S.running, noError)
+    expect(opState()).toBe(S.running)
+    expect(device.getAttribute('rvcOperationalState', 'operationalError').errorStateId).toBe(0)
+  })
+})
