@@ -1,8 +1,9 @@
-import type { RvcCleanMode, RvcOperationalState, RvcRunMode, ServiceArea } from 'matterbridge/matter/clusters'
+import type { RvcOperationalState, RvcRunMode, ServiceArea } from 'matterbridge/matter/clusters'
 
 import type { SharkIqVacuum } from './sharkiq-js/sharkiq.js'
 
-import { MatterbridgeRvcOperationalStateServer, RoboticVacuumCleaner } from 'matterbridge/devices'
+import { MatterbridgeRvcCleanModeServer, MatterbridgeRvcOperationalStateServer, RoboticVacuumCleaner } from 'matterbridge/devices'
+import { RvcCleanMode } from 'matterbridge/matter/clusters'
 
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
@@ -60,6 +61,26 @@ function holds(current: unknown, value: unknown): boolean {
 }
 
 /**
+ * A `RoboticVacuumCleaner` whose suction can change mid-clean.
+ *
+ * The vacuum takes a suction change while cleaning, but without the
+ * DirectModeChange feature Matterbridge rejects a clean mode change with
+ * InvalidInMode whenever the run mode is not Idle - after the handler has
+ * already sent it, so the vacuum changed and the controller reported a
+ * failure. The constructor installs the clean mode server itself and
+ * matter.js will not swap it afterwards, hence the override.
+ */
+class SharkVacuumCleaner extends RoboticVacuumCleaner {
+  override createDefaultRvcCleanModeClusterServer(currentMode?: number, supportedModes?: RvcCleanMode.ModeOption[]): this {
+    this.behaviors.require(MatterbridgeRvcCleanModeServer.with(RvcCleanMode.Feature.DirectModeChange), {
+      supportedModes: supportedModes ?? [],
+      currentMode: currentMode ?? 0,
+    })
+    return this
+  }
+}
+
+/**
  * Build the Matter `RoboticVacuumCleaner` endpoint for a vacuum.
  *
  * `serverMode` gives the vacuum its own Matter node and pairing code instead
@@ -70,7 +91,17 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
   // always declares the cluster, so a vacuum that reports no room list gets an
   // empty area list rather than Matterbridge's example rooms.
   const serviceArea = buildServiceAreaCluster(get_room_list(vacuumDevice), get_room_names(vacuumDevice))
-  const matterAccessory = new RoboticVacuumCleaner(vacuumDevice._name.toString(), vacuumDevice._dsn, {
+  // Mop-capable models also get the Mop and Vacuum then Mop modes.
+  const cleanModes = [
+    ...MATTER_CLEAN_MODES,
+    ...(readCleaningParameters(get_property_value(vacuumDevice, Properties.CLEANING_PARAMETERS)).mopCapable
+      ? MATTER_MOP_CLEAN_MODES
+      : []),
+  ].map(mode => ({
+    ...mode,
+    modeTags: [...mode.modeTags],
+  })) as RvcCleanMode.ModeOption[]
+  const matterAccessory = new SharkVacuumCleaner(vacuumDevice._name.toString(), vacuumDevice._dsn, {
     mode: serverMode ? 'server' : undefined,
     supportedRunModes: [
       {
@@ -91,16 +122,7 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
     currentRunMode: 0,
     // Suction level. Previously only reachable on HAP, where it is a fan
     // speed slider - Matter users had no way to change it at all (#88).
-    // Mop-capable models also get the Mop and Vacuum then Mop modes.
-    supportedCleanModes: [
-      ...MATTER_CLEAN_MODES,
-      ...(readCleaningParameters(get_property_value(vacuumDevice, Properties.CLEANING_PARAMETERS)).mopCapable
-        ? MATTER_MOP_CLEAN_MODES
-        : []),
-    ].map(mode => ({
-      ...mode,
-      modeTags: [...mode.modeTags],
-    })) as RvcCleanMode.ModeOption[],
+    supportedCleanModes: cleanModes,
     currentCleanMode: power_mode(vacuumDevice) ?? 0,
     supportedAreas: serviceArea.supportedAreas as ServiceArea.Area[],
     selectedAreas: serviceArea.selectedAreas,
