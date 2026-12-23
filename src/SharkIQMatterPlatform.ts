@@ -1,12 +1,13 @@
-import type { API, Logger, PlatformAccessory, PlatformConfig } from 'homebridge'
+import type { RvcCleanMode, RvcOperationalState, RvcRunMode, ServiceArea } from 'matterbridge/matter/clusters'
 
 import type { SharkIqVacuum } from './sharkiq-js/sharkiq.js'
+
+import { RoboticVacuumCleaner } from 'matterbridge/devices'
 
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
 import { SharkIQPlatform } from './platform.js'
-import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
-import { areaIdsToRoomNames, buildServiceAreaCluster, isKnownCleanMode, MATTER_CLEAN_MODES, matterOperationalError, matterPowerSourceState, OperatingModes, PAUSED_OPERATING_MODE, Properties } from './sharkiq-js/sharkiq.js'
+import { areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, docked_status, fault, find_device, get_room_list, is_paused, isKnownCleanMode, MATTER_CLEAN_MODES, matterOperationalError, matterPowerSourceState, mop_plate_attached, operating_mode, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
 import { safeTimerMs } from './utils.js'
 
 /**
@@ -19,23 +20,93 @@ import { safeTimerMs } from './utils.js'
 const COMMAND_SETTLE_DELAY = 3000
 
 /**
+ * Whether an attribute already holds a value. Structs (operationalError) are
+ * compared field by field: the stored copy is a different object every read.
+ */
+function holds(current: unknown, value: unknown): boolean {
+  if (typeof value === 'object' && value !== null && typeof current === 'object' && current !== null) {
+    return Object.entries(value).every(([key, field]) => (current as Record<string, unknown>)[key] === field)
+  }
+  return current === value
+}
+
+/**
+ * Build the Matter `RoboticVacuumCleaner` endpoint for a vacuum.
+ *
+ * `serverMode` gives the vacuum its own Matter node and pairing code instead
+ * of bridging it through Matterbridge.
+ */
+export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: boolean): RoboticVacuumCleaner {
+  // ServiceArea: room selection, from the vacuum's own map (#41). Matterbridge
+  // always declares the cluster, so a vacuum that reports no room list gets an
+  // empty area list rather than Matterbridge's example rooms.
+  const serviceArea = buildServiceAreaCluster(get_room_list(vacuumDevice))
+  const matterAccessory = new RoboticVacuumCleaner(vacuumDevice._name.toString(), vacuumDevice._dsn, {
+    mode: serverMode ? 'server' : undefined,
+    supportedRunModes: [
+      {
+        label: 'Idle',
+        mode: 0,
+        modeTags: [
+          { value: 16384 },
+        ],
+      },
+      {
+        label: 'Cleaning',
+        mode: 1,
+        modeTags: [
+          { value: 16385 },
+        ],
+      },
+    ] as RvcRunMode.ModeOption[],
+    currentRunMode: 0,
+    // Suction level. Previously only reachable on HAP, where it is a fan
+    // speed slider - Matter users had no way to change it at all (#88).
+    supportedCleanModes: MATTER_CLEAN_MODES.map(mode => ({
+      ...mode,
+      modeTags: [...mode.modeTags],
+    })) as RvcCleanMode.ModeOption[],
+    currentCleanMode: power_mode(vacuumDevice) ?? 0,
+    supportedAreas: serviceArea.supportedAreas as ServiceArea.Area[],
+    selectedAreas: serviceArea.selectedAreas,
+    currentArea: null,
+    supportedMaps: serviceArea.supportedMaps,
+    // operationalStateLabel is only permitted on manufacturer-specific
+    // states (IDs 128-191). Matter.js rejects it on the standard states
+    // below (0-66) as a conformance error and rolls back the whole
+    // registration (#83), so only the IDs are supplied. The list must
+    // still include the Error state (id 3) or the server also rolls back
+    // (#79).
+    operationalStateList: [
+      { operationalStateId: 0 },
+      { operationalStateId: 1 },
+      { operationalStateId: 2 },
+      { operationalStateId: 3 },
+      { operationalStateId: 64 },
+      { operationalStateId: 65 },
+      { operationalStateId: 66 },
+    ],
+    operationalState: 66 as RvcOperationalState.OperationalState,
+  })
+  const model = vacuumDevice._vac_model_number || 'Unknown'
+  // Test vendor id 0xFFF1: Shark has not certified this device.
+  matterAccessory.createDefaultBasicInformationClusterServer(vacuumDevice._name.toString(), vacuumDevice._dsn, 0xFFF1, 'Shark', 0x8000, model, 1, '1.0.0', 1, '1.0.0')
+  if (!serverMode) {
+    matterAccessory.createDefaultBridgedDeviceBasicInformationClusterServer(vacuumDevice._name.toString(), vacuumDevice._dsn, 0xFFF1, 'Shark', model, 1, '1.0.0')
+  }
+  return matterAccessory
+}
+
+/**
  * SharkIQMatterPlatform
  *
- * Extends the base HAP platform to add Homebridge v2.0 Matter support.
- * When the Homebridge Matter API is available and enabled, robot vacuums are
- * registered as native Matter `RoboticVacuumCleaner` endpoints via
- * `api.matter.registerPlatformAccessories()`. State is kept up-to-date by
- * periodic polling that calls `api.matter.updateAccessoryState()` directly —
- * no HAP platform accessories are created in the Matter code path, avoiding
- * duplicate accessories.
- *
- * If the Matter API is unavailable (e.g. running on Homebridge v1.x or Matter
- * is disabled by the user) the platform falls back transparently to the
- * standard HAP registration path inherited from {@link SharkIQPlatform}.
+ * Registers each robot vacuum as a native Matter `RoboticVacuumCleaner`
+ * endpoint. State is kept up-to-date by periodic polling that writes the
+ * endpoint's attributes directly.
  */
 export class SharkIQMatterPlatform extends SharkIQPlatform {
-  // Track restored Matter cached accessories
-  public readonly matterAccessories: Map<string, any> = new Map()
+  // Registered Matter endpoints, by DSN
+  public readonly matterAccessories: Map<string, RoboticVacuumCleaner> = new Map()
 
   /**
    * A function per vacuum that re-reads the cloud and pushes the result into
@@ -48,237 +119,59 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
   private readonly matterRefreshers: Map<string, () => Promise<void>> = new Map()
 
   protected override shutdownPolling(): void {
-    super.shutdownPolling()
     this.matterPollTimers.forEach(timer => clearInterval(timer))
     this.matterPollTimers.clear()
   }
 
-  constructor(
-    log: Logger,
-    config: PlatformConfig,
-    api: API,
-  ) {
-    super(log, config, api)
-
-    if (!(api as any).isMatterAvailable?.()) {
-      this.log.warn('Matter is not available in this version of Homebridge. SharkIQ will use HAP accessories.')
-    } else if (!(api as any).isMatterEnabled?.()) {
-      this.log.warn('Matter is not enabled in Homebridge. SharkIQ will use HAP accessories.')
-    } else {
-      this.log.info('Homebridge Matter support detected. SharkIQ will register vacuums as Matter accessories.')
-    }
-  }
-
   /**
-   * Called by Homebridge when a cached HAP accessory is restored from disk.
-   *
-   * Delegates to the parent so that `this.accessories` is populated for the
-   * HAP fallback path. When Matter mode is active, these cached HAP accessories
-   * are unregistered in `_cleanupCachedHapAccessories()` before Matter
-   * accessories are registered, preventing duplicates.
+   * Matterbridge holds attribute writes until the devices are configured, so
+   * polling starts here rather than at registration.
    */
-  configureAccessory(accessory: PlatformAccessory): void {
-    super.configureAccessory(accessory)
+  override async onConfigure(): Promise<void> {
+    await super.onConfigure()
+    this.vacuumDevices
+      .filter(vacuumDevice => this.matterAccessories.has(vacuumDevice._dsn))
+      .forEach(vacuumDevice => this._startVacuumPolling(vacuumDevice._dsn, vacuumDevice))
   }
 
   /**
-   * Called by Homebridge when a cached Matter accessory is restored from disk.
-   * Required for Matter-enabled platforms (mirrors `configureAccessory` for HAP).
+   * Register vacuums as Matter `RoboticVacuumCleaner` devices.
    */
-  configureMatterAccessory(accessory: any): void {
-    this.log.info('Loading cached Matter accessory:', accessory.displayName)
-    this.matterAccessories.set(accessory.UUID, accessory)
+  protected async discoverDevices(): Promise<void> {
+    await this._registerMatterDevices()
   }
 
   /**
-   * Override the HAP `discoverDevices` method.
-   *
-   * When the Matter API is fully initialised, cached HAP accessories are
-   * cleaned up and vacuums are registered as Matter `RoboticVacuumCleaner`
-   * accessories. Falls back to the standard HAP path when Matter is not available.
-   */
-  discoverDevices(): void {
-    const matterApi = (this.api as any).matter
-    const matterAvailable = !!(this.api as any).isMatterAvailable?.()
-      && !!(this.api as any).isMatterEnabled?.()
-      && !!matterApi
-      && typeof matterApi.registerPlatformAccessories === 'function'
-
-    if (!matterAvailable) {
-      this.log.info('Matter API not available; falling back to HAP for SharkIQ device registration.')
-      super.discoverDevices()
-      return
-    }
-
-    this._cleanupCachedHapAccessories()
-    this._registerMatterDevices(matterApi)
-  }
-
-  /**
-   * Unregister all cached HAP accessories before registering Matter accessories.
-   *
-   * Prevents duplicate accessories when a user upgrades to Homebridge v2 or
-   * switches from the HAP registration path to the Matter registration path.
-   */
-  private _cleanupCachedHapAccessories(): void {
-    if (this.accessories.length === 0) {
-      return
-    }
-
-    this.log.info(`Removing ${this.accessories.length} cached HAP accessor${this.accessories.length === 1
-      ? 'y'
-      : 'ies'} before Matter registration.`)
-    this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [...this.accessories])
-    this.accessories.splice(0, this.accessories.length)
-  }
-
-  /**
-   * Register all discovered vacuum devices using the Homebridge Matter API.
+   * Register all discovered vacuum devices with Matterbridge.
    *
    * For each vacuum:
-   * - Reuses a previously cached `MatterAccessory` when the UUID matches, or
-   *   creates a new plain-object descriptor satisfying the `MatterAccessory`
-   *   interface.
-   * - Starts a periodic polling loop that fetches live state from the Shark
-   *   cloud and pushes updates directly via `api.matter.updateAccessoryState`.
-   * - Removes any cached Matter accessories whose vacuums are no longer present.
-   *
-   * No HAP platform accessories are created in this path to avoid duplicate
-   * device entries.
+   * - Builds a `RoboticVacuumCleaner` endpoint and wires its command handlers.
+   * - Registers it; polling starts in `onConfigure`.
    */
-  private _registerMatterDevices(matterApi: any): void {
-    const accessoriesToRegister: any[] = []
-    const activeMatterAccessories: any[] = []
-    const cachedActiveMatterAccessories: any[] = []
-    const unusedMatterAccessories = new Map(this.matterAccessories)
+  private async _registerMatterDevices(): Promise<void> {
+    const serverMode = this.config.externalAccessory !== false
 
-    this.vacuumDevices.forEach((vacuumDevice) => {
-      const uuid = this.api.hap.uuid.generate(vacuumDevice._dsn.toString())
+    for (const vacuumDevice of this.vacuumDevices) {
+      const uuid = vacuumDevice._dsn
 
-      // Remove from the "unused" tracking map now that we've seen it
-      unusedMatterAccessories.delete(uuid)
-
-      let matterAccessory = this.matterAccessories.get(uuid)
-
-      if (!matterAccessory) {
-        // Build a new MatterAccessory descriptor for this vacuum
-        matterAccessory = {
-          UUID: uuid,
-          displayName: vacuumDevice._name.toString(),
-          deviceType: matterApi.deviceTypes?.RoboticVacuumCleaner,
-          serialNumber: vacuumDevice._dsn,
-          manufacturer: 'Shark',
-          model: vacuumDevice._vac_model_number || 'Unknown',
-          firmwareRevision: '1.0.0',
-          hardwareRevision: '1.0.0',
-          context: { dsn: vacuumDevice._dsn },
-          clusters: {
-            rvcRunMode: {
-              supportedModes: [
-                {
-                  label: 'Idle',
-                  mode: 0,
-                  modeTags: [
-                    { value: 16384 },
-                  ],
-                },
-                {
-                  label: 'Cleaning',
-                  mode: 1,
-                  modeTags: [
-                    { value: 16385 },
-                  ],
-                },
-              ],
-              currentMode: 0,
-            },
-            // Battery, so Home shows a charge level and warns when it is low (#88).
-            powerSource: matterPowerSourceState(vacuumDevice.battery()),
-            // Suction level. Previously only reachable on HAP, where it is a fan
-            // speed slider - Matter users had no way to change it at all (#88).
-            rvcCleanMode: {
-              supportedModes: [...MATTER_CLEAN_MODES],
-              currentMode: vacuumDevice.power_mode() ?? 0,
-            },
-            // ServiceArea: room selection, from the vacuum's own map (#41). Only
-            // declared when the vacuum reports a room list - advertising an empty
-            // area list would give a controller a picker with nothing in it.
-            ...(vacuumDevice.get_room_list?.()?.length
-              ? {
-                  serviceArea: buildServiceAreaCluster(vacuumDevice.get_room_list()),
-                }
-              : {}),
-            rvcOperationalState: {
-              // operationalStateLabel is only permitted on manufacturer-specific
-              // states (IDs 128-191). Matter.js rejects it on the standard states
-              // below (0-66) as a conformance error and rolls back the whole
-              // registration (#83), so only the IDs are supplied. The list must
-              // still include the Error state (id 3) or the server also rolls back
-              // (#79).
-              operationalStateList: [
-                { operationalStateId: 0 },
-                { operationalStateId: 1 },
-                { operationalStateId: 2 },
-                { operationalStateId: 3 },
-                { operationalStateId: 64 },
-                { operationalStateId: 65 },
-                { operationalStateId: 66 },
-              ],
-              operationalState: 66,
-            },
-          },
-          handlers: this._buildMatterHandlers(matterApi, uuid, vacuumDevice),
+      const matterAccessory = createMatterAccessory(vacuumDevice, serverMode)
+      // Matterbridge runs a handler before applying the command itself and
+      // does not wait for it, so the cloud request is started and left to run.
+      for (const [cluster, commands] of Object.entries(this._buildMatterHandlers(uuid, vacuumDevice))) {
+        for (const [command, handler] of Object.entries(commands)) {
+          matterAccessory.addCommandHandler(`${cluster[0].toUpperCase()}${cluster.slice(1)}.${command}` as any, ({ request }) => {
+            void handler(request ?? {})
+          })
         }
-        accessoriesToRegister.push(matterAccessory)
-        this.matterAccessories.set(uuid, matterAccessory)
-        this.log.info(`Preparing new Matter accessory for vacuum: ${vacuumDevice._name.toString()} (${vacuumDevice._dsn})`)
-      } else {
-        cachedActiveMatterAccessories.push(matterAccessory)
-        this.log.info(`Restoring cached Matter accessory for vacuum: ${vacuumDevice._name.toString()} (${vacuumDevice._dsn})`)
       }
 
-      activeMatterAccessories.push(matterAccessory)
-
-      // Start a polling loop to push live vacuum state into Matter cluster attributes
-      this._startVacuumPolling(matterApi, uuid, vacuumDevice)
-    })
-
-    // Register new Matter accessories with Homebridge
-    try {
-      const externalAccessory = this.config.externalAccessory || false
-      if (externalAccessory && typeof matterApi.publishExternalAccessories === 'function') {
-        if (cachedActiveMatterAccessories.length > 0
-          && typeof matterApi.unregisterPlatformAccessories === 'function') {
-          this.log.info(`Unregistering ${cachedActiveMatterAccessories.length} bridged Matter accessory(ies) before external publishing.`)
-          matterApi.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, cachedActiveMatterAccessories)
-        }
-
-        matterApi.publishExternalAccessories(PLUGIN_NAME, activeMatterAccessories)
-        this.log.info(`Published ${activeMatterAccessories.length} Matter accessory(ies) as external device(s).`)
-      } else if (accessoriesToRegister.length > 0) {
-        matterApi.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, accessoriesToRegister)
-        this.log.info(`Registered ${accessoriesToRegister.length} Matter accessory(ies) with Homebridge.`)
-      }
-    } catch (error) {
-      this.log.warn('Failed to register Matter accessories; falling back to HAP.', error)
-      super.discoverDevices()
-      return
-    }
-
-    // Remove any Matter accessories whose vacuums are no longer in the config
-    const toUnregister = [
-      ...unusedMatterAccessories.values(),
-    ]
-    toUnregister.forEach((unusedAccessory) => {
-      this.log.info(`Removing unused Matter accessory: ${unusedAccessory.displayName}`)
-      this.matterAccessories.delete(unusedAccessory.UUID)
-    })
-
-    if (toUnregister.length > 0) {
       try {
-        matterApi.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, toUnregister)
+        this.setSelectDevice(vacuumDevice._dsn, vacuumDevice._name, undefined, 'hub')
+        await this.registerDevice(matterAccessory)
+        this.matterAccessories.set(uuid, matterAccessory)
+        this.log.info(`Registered Matter device for vacuum: ${vacuumDevice._name.toString()} (${vacuumDevice._dsn})`)
       } catch (error) {
-        this.log.debug('Error unregistering stale Matter accessories:', error)
+        this.log.error(`Failed to register ${vacuumDevice._name} (${vacuumDevice._dsn}): ${error}`)
       }
     }
   }
@@ -298,7 +191,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
    * `resume` maps to a fresh start when the vacuum is docked or idle, and to a
    * plain resume-in-place when it is already paused mid-clean.
    */
-  private _buildMatterHandlers(_matterApi: any, uuid: string, vacuumDevice: SharkIqVacuum): Record<string, unknown> {
+  private _buildMatterHandlers(uuid: string, vacuumDevice: SharkIqVacuum): Record<string, Record<string, (request: any) => Promise<void>>> {
     // Anything that changes the vacuum calls this, so Home is told promptly
     // rather than up to a poll interval later (#88).
     const commandSent = () => this._refreshMatterStateAfterCommand(uuid)
@@ -310,7 +203,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
     let selectedAreaIds: number[] = []
 
     const startCleaning = () => {
-      const rooms = areaIdsToRoomNames(selectedAreaIds, vacuumDevice.get_room_list?.() ?? [])
+      const rooms = areaIdsToRoomNames(selectedAreaIds, get_room_list(vacuumDevice) ?? [])
       selectedAreaIds = []
       if (rooms.length > 0) {
         this.log.info(`Matter asked for a clean of: ${rooms.join(', ')}`)
@@ -318,11 +211,11 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
       // An empty list means a whole-house clean. It must stay empty rather than
       // becoming an empty area filter - that is what stopped the vacuum leaving
       // the dock in #68.
-      return vacuumDevice.clean_rooms(rooms)
+      return clean_rooms(vacuumDevice, rooms)
         .then(commandSent)
         .catch(createPromiseRejectionHandler(this.log, 'Matter start cleaning'))
     }
-    const returnToDock = () => vacuumDevice.cancel_clean()
+    const returnToDock = () => cancel_clean(vacuumDevice)
       .then(commandSent)
       .catch(createPromiseRejectionHandler(this.log, 'Matter return to dock'))
 
@@ -344,14 +237,14 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
           }
           const label = MATTER_CLEAN_MODES.find(m => m.mode === newMode)?.label ?? String(newMode)
           this.log.info(`Matter set the suction level to ${label}.`)
-          await vacuumDevice.set_property_value(Properties.POWER_MODE, newMode)
+          await set_property_value(vacuumDevice, Properties.POWER_MODE, newMode)
             .then(commandSent)
             .catch(createPromiseRejectionHandler(this.log, 'Matter set clean mode'))
         },
       },
       serviceArea: {
         selectAreas: async ({ newAreas }: { newAreas: number[] }) => {
-          const rooms = vacuumDevice.get_room_list?.() ?? []
+          const rooms = get_room_list(vacuumDevice) ?? []
           const names = areaIdsToRoomNames(newAreas ?? [], rooms)
           if ((newAreas ?? []).length > 0 && names.length === 0) {
             // Every id was unrecognised, most likely a stale selection from a
@@ -375,8 +268,8 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
           // ⚠️ Paused is PAUSED_OPERATING_MODE (STOP), not OperatingModes.PAUSE -
           // testing for PAUSE here never matched, so a paused vacuum was sent a
           // whole fresh clean instead of being resumed (#88).
-          if (vacuumDevice.is_paused()) {
-            await vacuumDevice.set_operating_mode(OperatingModes.START)
+          if (is_paused(vacuumDevice)) {
+            await set_operating_mode(vacuumDevice, OperatingModes.START)
               .then(commandSent)
               .catch(createPromiseRejectionHandler(this.log, 'Matter resume cleaning'))
           } else {
@@ -387,7 +280,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
           // ⚠️ PAUSED_OPERATING_MODE, not OperatingModes.PAUSE - writing PAUSE
           // does nothing on this vacuum, so Home showed Paused while it carried
           // on cleaning (#88).
-          await vacuumDevice.set_operating_mode(PAUSED_OPERATING_MODE)
+          await set_operating_mode(vacuumDevice, PAUSED_OPERATING_MODE)
             .then(commandSent)
             .catch(createPromiseRejectionHandler(this.log, 'Matter pause cleaning'))
         },
@@ -400,7 +293,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
       identify: {
         identify: async () => {
           this.log.info(`${vacuumDevice._name}: playing a sound to locate it`)
-          await vacuumDevice.find_device()
+          await find_device(vacuumDevice)
             .then(commandSent)
             .catch(createPromiseRejectionHandler(this.log, 'Matter locate vacuum'))
         },
@@ -409,11 +302,26 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
   }
 
   /**
-   * Start a periodic polling loop that fetches live vacuum state from the Shark
-   * cloud and pushes updates into Matter cluster attributes via
-   * `api.matter.updateAccessoryState`.
+   * Write a cluster's attributes on a registered endpoint, skipping those that
+   * already hold the value and those the endpoint does not have.
    */
-  private _startVacuumPolling(matterApi: any, uuid: string, vacuumDevice: SharkIqVacuum): void {
+  private async updateAccessoryState(uuid: string, cluster: string, attributes: Record<string, unknown>): Promise<void> {
+    const matterAccessory = this.matterAccessories.get(uuid)
+    if (!matterAccessory) {
+      return
+    }
+    for (const [attribute, value] of Object.entries(attributes)) {
+      if (matterAccessory.hasAttributeServer(cluster, attribute) && !holds(matterAccessory.getAttribute(cluster, attribute), value)) {
+        await matterAccessory.setAttribute(cluster, attribute, value as any, this.log)
+      }
+    }
+  }
+
+  /**
+   * Start a periodic polling loop that fetches live vacuum state from the Shark
+   * cloud and pushes updates into Matter cluster attributes.
+   */
+  private _startVacuumPolling(uuid: string, vacuumDevice: SharkIqVacuum): void {
     // Clamped: this value is used as a timer delay in milliseconds, and past
     // 2147483647 a Node timer does not throw - it quietly becomes 1 ms, which
     // would poll the vacuum a thousand times a second.
@@ -422,7 +330,7 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
 
     const updateMatterState = async () => {
       try {
-        await vacuumDevice.update([
+        await update(vacuumDevice, [
           Properties.DOCKED_STATUS,
           Properties.OPERATING_MODE,
           Properties.POWER_MODE,
@@ -437,10 +345,10 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
           Properties.MOP_PLATE_ATTACHED,
         ])
 
-        const mode = vacuumDevice.operating_mode()
-        const dockedStatus = vacuumDevice.docked_status()
+        const mode = operating_mode(vacuumDevice)
+        const dockedStatus = docked_status(vacuumDevice)
         const isActive = mode === OperatingModes.START || mode === OperatingModes.STOP
-        const isPaused = vacuumDevice.is_paused()
+        const isPaused = is_paused(vacuumDevice)
         const isDocked = invertDockedStatus
           ? dockedStatus !== 1
           : dockedStatus === 1
@@ -459,48 +367,46 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
         const runMode = isActive ? 1 : 0 // 1 = Cleaning, 0 = Idle
 
         // Faults and an empty water tank, as Matter's own error states (#88).
-        const fault = vacuumDevice.fault()
-        const waterTank = vacuumDevice.water_tank()
-        const operationalError = matterOperationalError(fault, waterTank, mode === OperatingModes.START)
+        const vacuumFault = fault(vacuumDevice)
+        const waterTank = water_tank(vacuumDevice)
+        const operationalError = matterOperationalError(vacuumFault, waterTank, mode === OperatingModes.START)
 
-        if (typeof matterApi.updateAccessoryState === 'function') {
-          await matterApi.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: runMode })
-          // ⚠️ Order matters. matter.js forces the state to Error whenever an
-          // error is set, and clears the error whenever the state moves away
-          // from Error. Setting the state first and the error second lets a real
-          // fault take precedence over "Docked", and lets a cleared fault fall
-          // back to the true state.
-          await matterApi.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState })
-          await matterApi.updateAccessoryState(uuid, 'rvcOperationalState', { operationalError })
-        }
+        await this.updateAccessoryState(uuid, 'rvcRunMode', { currentMode: runMode })
+        // ⚠️ Order matters. matter.js forces the state to Error whenever an
+        // error is set, and clears the error whenever the state moves away
+        // from Error. Setting the state first and the error second lets a real
+        // fault take precedence over "Docked", and lets a cleared fault fall
+        // back to the true state.
+        await this.updateAccessoryState(uuid, 'rvcOperationalState', { operationalState })
+        await this.updateAccessoryState(uuid, 'rvcOperationalState', { operationalError })
 
         // Battery and suction level, so Home reflects what the vacuum reports
         // rather than only what we last told it (#88).
-        const battery = vacuumDevice.battery()
-        await matterApi.updateAccessoryState(uuid, 'powerSource', matterPowerSourceState(battery))
-        const cleanMode = vacuumDevice.power_mode()
+        const vacuumBattery = battery(vacuumDevice)
+        await this.updateAccessoryState(uuid, 'powerSource', matterPowerSourceState(vacuumBattery))
+        const cleanMode = power_mode(vacuumDevice)
         if (isKnownCleanMode(cleanMode)) {
-          await matterApi.updateAccessoryState(uuid, 'rvcCleanMode', { currentMode: cleanMode })
+          await this.updateAccessoryState(uuid, 'rvcCleanMode', { currentMode: cleanMode })
         }
 
-        if (fault) {
-          this.log.warn(`${vacuumDevice._name}: ${fault.message}${fault.extendedCode
-            ? ` (extended code ${fault.extendedCode})`
+        if (vacuumFault) {
+          this.log.warn(`${vacuumDevice._name}: ${vacuumFault.message}${vacuumFault.extendedCode
+            ? ` (extended code ${vacuumFault.extendedCode})`
             : ''}`)
         }
 
         this.log.debug(`[Matter] Vacuum ${vacuumDevice._dsn}: runMode=${runMode}, operationalState=${operationalState}, `
-          + `battery=${battery.percent ?? 'unknown'}%${battery.charging ? ' (charging)' : ''}, cleanMode=${cleanMode}, `
+          + `battery=${vacuumBattery.percent ?? 'unknown'}%${vacuumBattery.charging ? ' (charging)' : ''}, cleanMode=${cleanMode}, `
           + `errorState=${operationalError.errorStateId}`)
         this.log.debug(
           '[Matter] Error code:',
-          fault?.code ?? 0,
+          vacuumFault?.code ?? 0,
           '| Water tank installed:',
           waterTank.installed ?? 'not reported',
           'empty:',
           waterTank.empty ?? 'not reported',
           '| Mop plate attached:',
-          vacuumDevice.mop_plate_attached() ?? 'not reported',
+          mop_plate_attached(vacuumDevice) ?? 'not reported',
         )
       } catch (error) {
         this.log.debug('Failed to update Matter vacuum state:', error)

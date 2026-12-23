@@ -3,14 +3,14 @@ import { antfu } from '@antfu/eslint-config'
 /** @type {typeof antfu} */
 export default antfu(
   {
-    // The release workflow downloads this just before npm publish, where
-    // prepublishOnly lints it, so it must not be held to this repo's style
-    ignores: ['.github/npm-version-script-esm.js'],
+    ignores: ['dist'],
     jsx: false,
     rules: {
       'curly': ['error', 'multi-line'],
       'new-cap': 'off',
-      'no-undef': 'error',
+      // TypeScript checks undefined identifiers itself, including DOM/Node
+      // globals (RequestInit, NodeJS) that this rule cannot see.
+      'no-undef': 'off',
       'perfectionist/sort-exports': 'error',
       'perfectionist/sort-imports': [
         'error',

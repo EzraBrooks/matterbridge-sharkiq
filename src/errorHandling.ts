@@ -1,4 +1,4 @@
-import type { Logger } from 'homebridge'
+import type { Log as Logger } from './sharkiq-js/sharkiq.js'
 
 /**
  * Centralized error handling utilities

@@ -1,60 +1,98 @@
-<p align="center">
-   <a href="https://github.com/homebridge-plugins/homebridge-sharkiq"><img alt="homebridge-sharkiq" src="https://raw.githubusercontent.com/homebridge-plugins/homebridge-sharkiq/latest/branding/Homebridge_x_SharkIQ.png" width="600px"></a>
-</p>
-<span align="center">
+# matterbridge-sharkiq
 
-## homebridge-sharkiq
+A [Matterbridge](https://github.com/Luligu/matterbridge) plugin that exposes Shark robot vacuums as Matter robotic vacuum cleaners. You can then control them from Apple Home, Google Home, Home Assistant or any other Matter controller.
 
-Homebridge plugin to integrate Shark IQ robot vacuums into HomeKit
+It talks to SharkNinja's cloud. That means the older Ayla Networks service, plus SharkNinja's newer API, which recent models require. The Shark cloud client is derived from [homebridge-sharkiq](https://github.com/homebridge-plugins/homebridge-sharkiq) by Bubba8291; see [NOTICE](NOTICE).
 
-[![npm](https://img.shields.io/npm/v/@homebridge-plugins/homebridge-sharkiq/latest?label=latest)](https://www.npmjs.com/package/@homebridge-plugins/homebridge-sharkiq)
-[![npm](https://img.shields.io/npm/v/@homebridge-plugins/homebridge-sharkiq/beta?label=beta)](https://github.com/homebridge/homebridge/wiki/How-to-Install-Alternate-Plugin-Versions)<br>
-[![npm](https://img.shields.io/npm/dt/@homebridge-plugins/homebridge-sharkiq)](https://www.npmjs.com/package/@homebridge-plugins/homebridge-sharkiq)
-[![Discord](https://img.shields.io/discord/432663330281226270?color=728ED5&logo=discord&label=hb-discord)](https://discord.gg/bHjKNkN)
+> **Status: early development.** Start, pause, resume, return to dock, suction and room cleans have been driven through the plugin on an RV2820 (whole-home and room cleans); it has not yet been paired with a Matter controller. See [Known limitations](#known-limitations).
 
-</span>
+## Features
 
-### Plugin Information
+| Matter | Shark |
+|---|---|
+| Run mode **Idle / Cleaning** | Start (whole home or selected rooms), return to dock |
+| Clean mode **Eco / Normal / Max** | Suction power |
+| Pause / Resume / Go home | Pause, resume, return to dock |
+| Operational state | Running, Paused, Stopped, Docked, Error |
+| Errors | Shark error codes mapped to Matter errors (wheels or brush jammed, stuck, sensor obscured, bin missing, water tank empty, …) |
+| Service areas | Rooms from your SharkClean map, for room cleaning |
+| Battery | Percentage, charge level, charging state |
+| Identify | Plays the find-my-robot sound |
 
-- This plugin allows you to view and control your Shark IQ robot vacuums within HomeKit. The plugin:
-  - connects to SharkNinja's cloud to discover and control your robots, using the older Ayla Networks service plus SharkNinja's newer service, which recent models need
-  - supports both the US and EU regions
-  - uses Matter automatically when Matter is turned on in Homebridge `v2`, including cleaning single rooms, and uses HomeKit (HAP) otherwise
+## Requirements
 
-### Prerequisites
+- Matterbridge 3.11 or later, on Node.js 22, 24 or 26.
+- A Shark robot vacuum set up in the SharkClean app.
 
-- To use this plugin, you will need to already have:
-  - [Node](https://nodejs.org): latest version of `v22`, `v24` or `v26` - any other major version is not supported.
-  - [Homebridge](https://homebridge.io): `v1.11.4` or later, or `v2` (Matter needs `v2`) - refer to link for more information and installation instructions.
-  - A Shark IQ robot vacuum set up in the SharkClean app.
+## Installation
 
-### Setup
+Install `matterbridge-sharkiq` from the Matterbridge frontend, or run:
 
-- [Installation](https://github.com/homebridge-plugins/homebridge-sharkiq/wiki/Installation)
-- [Configuration](https://github.com/homebridge-plugins/homebridge-sharkiq/wiki/Configuration)
-- [Beta Version](https://github.com/homebridge-plugins/homebridge-sharkiq/wiki/Beta-Version)
-- [Node Version](https://github.com/homebridge-plugins/homebridge-sharkiq/wiki/Node-Version)
+```sh
+npm install -g matterbridge-sharkiq
+matterbridge -add matterbridge-sharkiq
+```
 
-### Features
+## Signing in
 
-- A fan tile that starts and stops a clean, with its speed setting the power level (Eco, Normal or Max)
-- A "Paused" switch to pause and resume a clean
-- A "Docked" contact sensor that reports when the robot is docked
-- The battery level, charging state and low battery warning
-- Optional Error, Water Tank and Mop Plate sensors
+SharkNinja only supports a browser sign-in, so this takes two steps in the plugin's settings in the Matterbridge frontend:
 
-### Help/About
+1. If your account is in the UK or Europe, enable **SharkClean European Server** and save.
+2. Click **Generate login URL**, then reload the page and reopen the plugin settings. The URL is in the **Login URL** field.
+3. Open that URL **on a device that does not have the SharkClean app installed**, and sign in. If the app is installed, it intercepts the redirect and uses up the one-time code (you'll see a "Linking Error").
+4. The browser ends on a page it cannot open, with an address beginning `com.sharkninja.shark://`. Copy that whole address, or just its `code=` value.
+5. Paste it into **Sign in** and click the button. Then restart Matterbridge.
 
-- [Common Errors](https://github.com/homebridge-plugins/homebridge-sharkiq/wiki/Common-Errors)
-- [Support Request](https://github.com/homebridge-plugins/homebridge-sharkiq/issues/new/choose)
-- [Changelog](https://github.com/homebridge-plugins/homebridge-sharkiq/blob/latest/CHANGELOG.md)
+Tokens are stored in `~/Matterbridge/matterbridge-sharkiq/` and refresh automatically. The file names match homebridge-sharkiq's, so if you are migrating you can copy `.sharkiq.json` and `.sharkiq_auth0.json` there instead of signing in again.
 
-### Credits
+## Configuration
 
-- To Bubba8291: the original creator of this plugin.
-- To the creators/contributors of [Homebridge](https://homebridge.io) who make this plugin possible.
+| Option | Default | |
+|---|---|---|
+| `europe` | `false` | Use SharkNinja's UK/EU servers. |
+| `vacuums` | `[]` | Serial numbers (DSNs) to expose. Empty exposes all of them. DSNs are logged at startup. |
+| `externalAccessory` | `true` | Make each vacuum its own Matter device with its own pairing code. Apple Home and Google Home handle bridged vacuums poorly. |
+| `dockedUpdateInterval` | `30000` | Milliseconds between status polls. |
+| `invertDockedStatus` | `false` | For vacuums that report the dock the wrong way round. |
+| `matrixClean` | `false` | Use the app's two-pass "Matrix Clean" for room cleans. |
 
-### Disclaimer
+Shark's cloud has no push updates, so the state in your Matter controller can be up to one poll interval behind. A poll also runs a few seconds after every command.
 
-- I am in no way affiliated with SharkNinja and this plugin is a personal project that I maintain in my free time.
-- Use this plugin entirely at your own risk - please see licence for more information.
+## Known limitations
+
+These are inherited from homebridge-sharkiq and will be fixed separately:
+
+- Vacuums on SharkNinja's newer API report the dock as `true`/`false`, which is not recognised, so a docked vacuum shows as Stopped.
+- The room list used to build the areas can differ from the one used when a room clean starts (older vs newer API), and areas are numbered by position, so a room clean can target the wrong room.
+- Matterbridge rejects a suction change while cleaning, although the vacuum applies it.
+- Room cleaning requires a vacuum that reports a room list (`Robot_Room_List`). Many models don't.
+- Identify (`Find_Device`) is accepted by the cloud, but nobody has confirmed the vacuum beeps.
+- Mop-specific cleaning modes are not exposed yet. The water tank is only reported as an error.
+
+## Development
+
+```sh
+npm install        # matterbridge is a devDependency for types and tests (npm >= 11)
+npm test
+npm run lint
+npm run build
+```
+
+The plugin is a port of homebridge-sharkiq that keeps upstream's code in place. `src/SharkIQMatterPlatform.ts` is upstream's Homebridge Matter platform, ported to Matterbridge's `RoboticVacuumCleaner`; `src/platform.ts` handles sign-in and discovery; `src/sharkiq-js/` is upstream's Shark cloud client.
+
+To capture real property dumps as test fixtures:
+
+```sh
+npm run build
+node scripts/dump.mjs --label docked     # signs in interactively the first time
+```
+
+`matterbridge` is a devDependency only, for types and tests. Matterbridge refuses to load a plugin whose `package.json` lists `matterbridge` (or any `@matter`/`@matterbridge` package) in **any** dependency field, peer and dev included. So `npm pack` strips those entries from the packed manifest (`scripts/pack-manifest.mjs`, run as `prepack`/`postpack`). At runtime the plugin uses the host's matterbridge.
+
+To try a local build in Matterbridge, install the packed tarball rather than adding the repo directory, because the repo's own `package.json` still lists the devDependency.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+This project is not affiliated with SharkNinja.
