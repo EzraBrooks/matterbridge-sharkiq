@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file. This project uses [Semantic Versioning](https://semver.org/)
 
+## matterbridge-sharkiq v0.1.0 (Unreleased)
+
+Forked from homebridge-sharkiq v1.6.7 and reworked as a [Matterbridge](https://github.com/Luligu/matterbridge) plugin.
+
+### Changed
+
+- Removed the Homebridge platform, HAP accessory, Homebridge UI and Homebridge release tooling
+- Ported the Shark cloud client to a Homebridge-independent module
+
+---
+
+The entries below are the history of the upstream homebridge-sharkiq project.
+
 ## v1.6.8 (Pending Release)
 
 ### Changed
