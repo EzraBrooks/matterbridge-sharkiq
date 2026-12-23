@@ -53,11 +53,11 @@ Tokens are stored in `~/Matterbridge/matterbridge-sharkiq/` and refresh automati
 | `europe` | `false` | Use SharkNinja's UK/EU servers. |
 | `vacuums` | `[]` | Serial numbers (DSNs) to expose. Empty exposes all of them. DSNs are logged at startup. |
 | `externalAccessory` | `true` | Make each vacuum its own Matter device with its own pairing code. Apple Home and Google Home handle bridged vacuums poorly. |
-| `dockedUpdateInterval` | `30000` | Milliseconds between status polls. |
+| `dockedUpdateInterval` | `30000` | Milliseconds between status polls while docked or idle. While cleaning or returning, the vacuum is polled every 5 seconds. |
 | `invertDockedStatus` | `false` | For vacuums that report the dock the wrong way round. |
 | `matrixClean` | `false` | Use the app's two-pass "Matrix Clean" for room cleans. |
 
-Shark's cloud has no push updates, so the state in your Matter controller can be up to one poll interval behind. A poll also runs a few seconds after every command.
+Shark's cloud has no push updates, so the state in your Matter controller can be up to one poll interval behind: 5 seconds while cleaning, `dockedUpdateInterval` while docked. A poll also runs a few seconds after every command.
 
 ## Tested hardware
 

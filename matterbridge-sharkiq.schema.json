@@ -63,7 +63,7 @@
     },
     "dockedUpdateInterval": {
       "title": "Docked Update Interval",
-      "description": "Milliseconds between status updates.",
+      "description": "Milliseconds between status updates while the vacuum is on its dock or idle. While it is cleaning or returning it is checked every 5 seconds.",
       "type": "integer",
       "default": 30000,
       "minimum": 1000,
