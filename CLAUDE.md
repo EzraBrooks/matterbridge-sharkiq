@@ -20,6 +20,13 @@ This is a port of homebridge-sharkiq, kept where upstream has it so the port dif
   - Nothing in the client imports matterbridge.
 - Upstream's tests live next to the code (`src/**/*.test.ts`); new tests are in `test/`.
 
+## Shark API facts (verified on hardware, 2026-12-14)
+
+- Both test robots have migrated off Ayla: their Ayla data is months stale. Read live state from the SharkNinja ("skegox") API only.
+- Newer firmware (RV2930) reports `sys_st` in `Operating_Mode_Ex` (4 paused, 6 cleaning, 7 returning, 13 docked, 32 dock activity). Its `DockedStatus`/`Charging_Status` go stale for hours, and it reports `Operating_Mode` 6 during room cleans. Older firmware (RV2820) has no `sys_st` but keeps `DockedStatus` current. On the newer API, `DockedStatus` is a boolean.
+- `Operating_Mode` 1 (PAUSE) is ignored; pause with 0 (STOP). Resume with 2.
+- Test fixtures in `test/fixtures/` are sanitized real captures; their `_note` gives provenance.
+
 ## Matterbridge / Matter gotchas
 
 - Matterbridge rejects any plugin whose package.json names `matterbridge`, `@matter*` or `@matterbridge*` in any dependency field. The packed manifest is stripped by `scripts/pack-manifest.mjs`. Never add these as dependencies or peerDependencies.

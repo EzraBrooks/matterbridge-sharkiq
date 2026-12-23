@@ -9,7 +9,7 @@ import { Buffer, transcode } from 'node:buffer'
 import { safeJsonParse } from '../utils.js'
 import { attempt_refresh, get_auth_header, makeRequest } from './ayla_api.js'
 import { global_vars } from './const.js'
-import { ERROR_MESSAGES, OperatingModes, PowerModes, Properties } from './properties.js'
+import { CLEANING_MODES, ERROR_MESSAGES, OperatingModes, PowerModes, Properties, SystemStatus } from './properties.js'
 import { available, describeState, getPropertyValues, setProperty } from './skegox_api.js'
 
 // Strip text from property name
@@ -561,6 +561,169 @@ export function matterOperationalError(
   return { errorStateId: MATTER_ERROR_STATE.noError }
 }
 
+/**
+ * Matter RVC operational state ids.
+ *
+ * ⚠️ Spec values, asserted against `@matter/types`' own enum in
+ * `test/state.test.ts`, for the same reason as {@link MATTER_ERROR_STATE}.
+ */
+export const MATTER_OPERATIONAL_STATE = {
+  stopped: 0,
+  running: 1,
+  paused: 2,
+  error: 3,
+  seekingCharger: 64,
+  charging: 65,
+  docked: 66,
+  /** Matter 1.4, for self-emptying docks. */
+  emptyingDustBin: 67,
+} as const
+
+/**
+ * `sys_st` on newer firmware: from `Operating_Mode_Ex` (a JSON string like
+ * `{"operating_mode":6,"sys_st":6}`), else `robot_status`. Undefined on older
+ * firmware, where `robot_status` is absent or stuck at 0.
+ */
+export function readSystemStatus(rawOperatingModeEx: unknown, rawRobotStatus: unknown): number | undefined {
+  if (typeof rawOperatingModeEx === 'string' && rawOperatingModeEx.trim().startsWith('{')) {
+    try {
+      const status = readNumber((JSON.parse(rawOperatingModeEx) as { sys_st?: unknown }).sys_st)
+      if (status !== undefined) {
+        return status
+      }
+    } catch {}
+  }
+  if (rawOperatingModeEx === undefined) {
+    return undefined
+  }
+  const status = readNumber(rawRobotStatus)
+  return status === 0
+    ? undefined
+    : status
+}
+
+/**
+ * Whether the dock is emptying the bin. `Evacuating` is unreliable on newer
+ * firmware: on the RV2930 it was true while *returning* to empty mid-mission,
+ * and stayed false through the end-of-mission emptying, while `evacuate` read
+ * 40 during both emptyings and 0 otherwise.
+ */
+export function isEvacuating(rawEvacuate: unknown, rawEvacuating: unknown): boolean {
+  const evacuate = readNumber(rawEvacuate)
+  if (evacuate !== undefined) {
+    return evacuate > 0
+  }
+  return readFlag(rawEvacuating) === true
+}
+
+/**
+ * Whether a vacuum-then-mop clean is between its stages: the vacuum stage is
+ * done and the robot is on its way to (or at) the dock before mopping.
+ * `CleaningParameters` (a JSON string on mop-capable models) reads
+ * `Dry:1, Deep:1` then, and `Wet:1, Deep:1` once the mop stage has run.
+ * `Operating_Mode` can't tell the two apart: it is RETURN in both.
+ */
+export function isBetweenStages(rawCleaningParameters: unknown): boolean {
+  if (typeof rawCleaningParameters !== 'string' || !rawCleaningParameters.trim().startsWith('{')) {
+    return false
+  }
+  try {
+    const params = JSON.parse(rawCleaningParameters) as Record<string, unknown>
+    return readFlag(params.Deep) === true && readFlag(params.Dry) === true && readFlag(params.Wet) !== true
+  } catch {
+    return false
+  }
+}
+
+/** Whether `AreasToClean_V3` holds a job (as opposed to the idle placeholder `*`). */
+export function isJobActive(rawAreasToCleanV3: unknown): boolean {
+  if (typeof rawAreasToCleanV3 !== 'string' || !rawAreasToCleanV3.trim().startsWith('{')) {
+    return false
+  }
+  try {
+    const job = JSON.parse(rawAreasToCleanV3) as { areas_to_clean?: Record<string, unknown> }
+    return job.areas_to_clean !== undefined && Object.keys(job.areas_to_clean).length > 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The vacuum's Matter operational state, and whether a clean is in progress
+ * (the Cleaning run mode).
+ *
+ * Newer firmware reports `sys_st` (see {@link SystemStatus}); its
+ * `DockedStatus`/`Charging_Status` can be hours stale, so a cleaning robot
+ * read as docked. Older firmware only has Operating_Mode, DockedStatus and
+ * Charging_Status, from which "returning" and "charging on the dock" are
+ * inferred. DockedStatus is a number on Ayla and a boolean on the newer API.
+ */
+export function matterRunState(vacuum: SharkIqVacuum, invertDockedStatus = false): { operationalState: number, cleaning: boolean } {
+  const evacuating = isEvacuating(get_property_value(vacuum, Properties.EVACUATE), get_property_value(vacuum, Properties.EVACUATING))
+  const onDock = () => {
+    if (evacuating) {
+      return MATTER_OPERATIONAL_STATE.emptyingDustBin
+    }
+    return battery(vacuum).charging
+      ? MATTER_OPERATIONAL_STATE.charging
+      : MATTER_OPERATIONAL_STATE.docked
+  }
+  const fromSystemStatus = (): number | undefined => {
+    switch (readSystemStatus(get_property_value(vacuum, Properties.OPERATING_MODE_EX), get_property_value(vacuum, Properties.ROBOT_STATUS))) {
+      case SystemStatus.PAUSED: return MATTER_OPERATIONAL_STATE.paused
+      case SystemStatus.STOPPED_BY_ERROR: return MATTER_OPERATIONAL_STATE.stopped
+      case SystemStatus.CLEANING: return MATTER_OPERATIONAL_STATE.running
+      case SystemStatus.RETURNING: return MATTER_OPERATIONAL_STATE.seekingCharger
+      case SystemStatus.DOCKED: return onDock()
+      case SystemStatus.DOCK_ACTIVITY:
+        if (evacuating) {
+          return MATTER_OPERATIONAL_STATE.emptyingDustBin
+        }
+        // At mission start the robot reports dock activity (pad prep) and may
+        // then report nothing more until the next command: with a job set, it
+        // is out cleaning.
+        return isJobActive(get_property_value(vacuum, Properties.AREAS_TO_CLEAN_V3))
+          ? MATTER_OPERATIONAL_STATE.running
+          : MATTER_OPERATIONAL_STATE.docked
+      default: return undefined
+    }
+  }
+  const fromOlderSignals = (): number => {
+    const docked = readFlag(docked_status(vacuum))
+    if (invertDockedStatus
+      ? docked === false
+      : docked === true) {
+      return onDock()
+    }
+    const mode = readNumber(operating_mode(vacuum))
+    if (mode !== undefined && CLEANING_MODES.includes(mode)) {
+      return MATTER_OPERATIONAL_STATE.running
+    }
+    switch (mode) {
+      case OperatingModes.RETURN: return MATTER_OPERATIONAL_STATE.seekingCharger
+      case PAUSED_OPERATING_MODE: return MATTER_OPERATIONAL_STATE.paused
+      default: return MATTER_OPERATIONAL_STATE.stopped
+    }
+  }
+  const operationalState = fromSystemStatus() ?? fromOlderSignals()
+  // A trip home to empty the bin or recharge before resuming is still part
+  // of the mission: the job is still set, the robot says it will resume, or
+  // a vacuum-then-mop clean is between its stages.
+  const midMission = isJobActive(get_property_value(vacuum, Properties.AREAS_TO_CLEAN_V3))
+    || readFlag(get_property_value(vacuum, Properties.RECHARGING_TO_RESUME)) === true
+    || isBetweenStages(get_property_value(vacuum, Properties.CLEANING_PARAMETERS))
+  const homeAndBack = [
+    MATTER_OPERATIONAL_STATE.seekingCharger,
+    MATTER_OPERATIONAL_STATE.emptyingDustBin,
+    MATTER_OPERATIONAL_STATE.charging,
+    MATTER_OPERATIONAL_STATE.docked,
+  ] as number[]
+  const cleaning = operationalState === MATTER_OPERATIONAL_STATE.running
+    || operationalState === MATTER_OPERATIONAL_STATE.paused
+    || (midMission && homeAndBack.includes(operationalState))
+  return { operationalState, cleaning }
+}
+
 export interface DeviceDct {
   dsn: string
   key: string
@@ -705,6 +868,12 @@ function _update_metadata(vacuum: SharkIqVacuum): void {
     vacuum._vac_serial_number = model_serial_split[1] ?? ''
   } else {
     vacuum.log.debug(`No model or serial number reported for ${vacuum._dsn}.`)
+  }
+  // Vacuums on the newer API report the model on its own, space-padded
+  // ("RV2820VEUS      "), and no serial.
+  const model_number = get_property_value(vacuum, Properties.DEVICE_MODEL_NUMBER)
+  if (typeof model_number === 'string' && model_number.trim() !== '') {
+    vacuum._vac_model_number = model_number.trim()
   }
   vacuum._firmware_version = get_property_value(vacuum, Properties.ROBOT_FIRMWARE_VERSION) ?? ''
 }
