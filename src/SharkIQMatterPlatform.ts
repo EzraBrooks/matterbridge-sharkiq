@@ -7,7 +7,7 @@ import { RoboticVacuumCleaner } from 'matterbridge/devices'
 import { TIMEOUTS } from './constants.js'
 import { createPromiseRejectionHandler } from './errorHandling.js'
 import { SharkIQPlatform } from './platform.js'
-import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, fault, find_device, get_room_list, is_paused, isKnownCleanMode, MATTER_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
+import { _update_metadata, areaIdsToRoomNames, battery, buildServiceAreaCluster, cancel_clean, clean_rooms, fault, find_device, get_room_list, get_room_names, is_paused, isKnownCleanMode, load_room_map, MATTER_CLEAN_MODES, MATTER_OPERATIONAL_STATE, matterOperationalError, matterPowerSourceState, matterRunState, mop_plate_attached, OperatingModes, PAUSED_OPERATING_MODE, power_mode, Properties, set_operating_mode, set_property_value, update, water_tank } from './sharkiq-js/sharkiq.js'
 import { safeTimerMs } from './utils.js'
 
 /**
@@ -40,7 +40,7 @@ export function createMatterAccessory(vacuumDevice: SharkIqVacuum, serverMode: b
   // ServiceArea: room selection, from the vacuum's own map (#41). Matterbridge
   // always declares the cluster, so a vacuum that reports no room list gets an
   // empty area list rather than Matterbridge's example rooms.
-  const serviceArea = buildServiceAreaCluster(get_room_list(vacuumDevice))
+  const serviceArea = buildServiceAreaCluster(get_room_list(vacuumDevice), get_room_names(vacuumDevice))
   const matterAccessory = new RoboticVacuumCleaner(vacuumDevice._name.toString(), vacuumDevice._dsn, {
     mode: serverMode ? 'server' : undefined,
     supportedRunModes: [
@@ -163,6 +163,10 @@ export class SharkIQMatterPlatform extends SharkIQPlatform {
       // room clean could start in the wrong room.
       await update(vacuumDevice, [])
       _update_metadata(vacuumDevice)
+      const roomMap = await load_room_map(vacuumDevice)
+      this.log.info(`${vacuumDevice._name}: ${roomMap.rooms.length > 0
+        ? `rooms ${roomMap.names.join(', ')}`
+        : 'no room list reported; room cleaning unavailable'}.`)
 
       const matterAccessory = createMatterAccessory(vacuumDevice, serverMode)
       // Matterbridge runs a handler before applying the command itself and

@@ -269,6 +269,28 @@ export async function getPropertyValues(skegox_api: SkegoxApi, dsn: string): Pro
 
 // One-line summary of what the new API currently holds for this vacuum,
 // used after a command to see whether the write landed and was picked up
+/**
+ * The vacuum's MARD (map area definition) file: the current map's rooms with
+ * the names they have in the SharkClean app. Served through a presigned
+ * download URL (endpoint per shark2mqtt). Undefined if the vacuum has none.
+ */
+export async function getMard(skegox_api: SkegoxApi, dsn: string): Promise<unknown> {
+  const deviceId = skegox_api.dsn_to_device_id.get(String(dsn).trim().toUpperCase())
+  if (!deviceId || !skegox_api.household_id) {
+    return Promise.reject(new Error(`Vacuum ${dsn} is not mapped on the new SharkNinja API.`))
+  }
+  const listing = await request(skegox_api, 'GET', `/devicesEndUserController/${skegox_api.household_id}/devices/${deviceId}/property-files?properties=MARD`)
+  const url: unknown = listing?.files?.[0]?.presignedUrl
+  if (typeof url !== 'string' || !url.startsWith('https://')) {
+    return undefined
+  }
+  const response = await fetch(url)
+  if (!response.ok) {
+    return Promise.reject(new Error(`SharkNinja MARD download failed (HTTP ${response.status})`))
+  }
+  return response.json()
+}
+
 export async function describeState(skegox_api: SkegoxApi, dsn: string): Promise<string> {
   const deviceId = skegox_api.dsn_to_device_id.get(String(dsn).trim().toUpperCase())
   if (!deviceId || !skegox_api.household_id) {

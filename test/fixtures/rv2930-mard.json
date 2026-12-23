@@ -1,0 +1,49 @@
+{
+  "_note": "Rooms from the RV2930XEUS MARD file (2026-12-14), geometry and map image removed.",
+  "floor_id": "577D3F37",
+  "version": "1.1",
+  "areas": [
+    {
+      "robot_room_name": "AZ_1",
+      "user_room_name": "Dining Room",
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserRoom:AZ_1",
+      "cleaning_parameter_set": 1
+    },
+    {
+      "robot_room_name": "AZ_3",
+      "user_room_name": "Kitchen",
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserRoom:AZ_3",
+      "cleaning_parameter_set": 1
+    },
+    {
+      "robot_room_name": "AZ_2",
+      "user_room_name": "Hallway",
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserRoom:AZ_2",
+      "cleaning_parameter_set": 1
+    },
+    {
+      "robot_room_name": "AZ_6",
+      "user_room_name": "Living Room 1",
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserRoom:AZ_6",
+      "cleaning_parameter_set": 1
+    },
+    {
+      "robot_room_name": "AZ_5",
+      "user_room_name": "Laundry Room",
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserRoom:AZ_5",
+      "cleaning_parameter_set": 1
+    },
+    {
+      "robot_room_name": "AZ_7",
+      "user_room_name": "Bathroom",
+      "area_type": "to_be_cleaned",
+      "area_meta_data": "UserRoom:AZ_7",
+      "cleaning_parameter_set": 1
+    }
+  ]
+}
