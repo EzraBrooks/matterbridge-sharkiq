@@ -5,12 +5,13 @@
 
 import type { RoboticVacuumCleaner } from 'matterbridge/devices'
 
+import { CommonAreaNamespaceTag } from 'matterbridge/matter'
 import { PowerSource, RvcCleanMode, RvcOperationalState, RvcRunMode, ServiceArea } from 'matterbridge/matter/clusters'
 import { addBridgedDevice, createServerNode, createTestEnvironment, destroyTestEnvironment, flushServerNode, setupTest } from 'matterbridge/test-utils/vitest'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { create_shark_vacuum, matterPowerSourceState, readVacuumBattery } from '../src/sharkiq-js/sharkiq.js'
-import { createMatterAccessory } from '../src/SharkIQMatterPlatform.js'
+import { areaTypeForRoom, createMatterAccessory } from '../src/SharkIQMatterPlatform.js'
 
 let vacuums = 0
 
@@ -115,5 +116,23 @@ describe('createMatterAccessory', () => {
     expect(await device.setAttribute('rvcOperationalState', 'operationalState', RvcOperationalState.OperationalState.Running)).toBe(true)
     expect(await device.setAttribute('rvcOperationalState', 'operationalError', { errorStateId: RvcOperationalState.ErrorState.BrushJammed })).toBe(true)
     expect(device.getAttribute(RvcOperationalState.Cluster, 'operationalState')).toBe(RvcOperationalState.OperationalState.Error)
+  })
+})
+
+describe('areaTypeForRoom', () => {
+  it.each([
+    ['Kitchen', CommonAreaNamespaceTag.Kitchen.tag],
+    ['Living Room 1', CommonAreaNamespaceTag.LivingRoom.tag],
+    ['Downstairs Toilet', CommonAreaNamespaceTag.Toilet.tag],
+    ['Dining Room', CommonAreaNamespaceTag.Dining.tag],
+    ['Laundry Room', CommonAreaNamespaceTag.LaundryRoom.tag],
+    ['Guest Bedroom', CommonAreaNamespaceTag.GuestBedroom.tag],
+    ['Hall', CommonAreaNamespaceTag.Hallway.tag],
+  ])('%s', (room, tag) => {
+    expect(areaTypeForRoom(room)).toBe(tag)
+  })
+
+  it('leaves names it does not recognise without a type', () => {
+    expect(areaTypeForRoom('Room 7')).toBeNull()
   })
 })

@@ -220,17 +220,43 @@ export interface MatterSupportedArea {
 }
 
 /**
- * Turn the vacuum's room list into Matter `supportedAreas`.
- *
- * ⚠️ Area ids are the room's 1-based position in the list, so they are only as
- * stable as the order the vacuum reports. If a user renames or reorders rooms in
- * the SharkClean app, a controller's saved selection can point at a different
- * room. Ids start at 1 because 0 is a reserved-looking value that some
- * controllers treat as "unset".
+ * A stable, non-zero uint31 area id for a room (FNV-1a over the robot's room
+ * id). Ids that were list positions pointed at a different room after the
+ * user deleted or reordered rooms in the SharkClean app, silently retargeting
+ * a controller's saved selections. The robot's room id ("AZ_1") survives a
+ * rename too.
+ */
+export function areaIdForRoom(room: string): number {
+  let hash = 0x811C9DC5
+  for (const char of room) {
+    hash ^= char.codePointAt(0)!
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return (hash & 0x7FFFFFFF) || 1
+}
+
+/** Area ids for a room list, one each; a rare hash collision moves to the next free id. */
+function areaIdsForRooms(rooms: string[]): number[] {
+  const used = new Set<number>()
+  return rooms.map((room) => {
+    let id = areaIdForRoom(room)
+    while (used.has(id)) {
+      id = (id % 0x7FFFFFFF) + 1
+    }
+    used.add(id)
+    return id
+  })
+}
+
+/**
+ * Turn the vacuum's room list into Matter `supportedAreas`, with ids from
+ * {@link areaIdForRoom}. Ids are never 0, which some controllers treat as
+ * "unset".
  */
 export function buildSupportedAreas(rooms: string[], names: string[] = rooms): MatterSupportedArea[] {
+  const ids = areaIdsForRooms(rooms)
   return rooms.map((room, index) => ({
-    areaId: index + 1,
+    areaId: ids[index],
     mapId: null,
     areaInfo: {
       locationInfo: { locationName: names[index] || room, floorNumber: null, areaType: null },
@@ -282,8 +308,9 @@ export function buildServiceAreaCluster(rooms: string[], names: string[] = rooms
  * what stopped the vacuum leaving the dock in #68.
  */
 export function areaIdsToRoomNames(areaIds: number[], rooms: string[]): string[] {
+  const ids = areaIdsForRooms(rooms)
   return areaIds
-    .map(id => rooms[id - 1])
+    .map(id => rooms[ids.indexOf(id)])
     .filter((name): name is string => typeof name === 'string')
 }
 
